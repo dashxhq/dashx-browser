@@ -97,6 +97,8 @@ const ELEMENT_TYPES = new Set([
 
 const MAX_PROTECTED_SCAN = 2000
 
+const MAX_SIBLINGS_COUNTED = 1000
+
 const HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml'
 
 const XLINK_NAMESPACE = 'http://www.w3.org/1999/xlink'
@@ -157,6 +159,8 @@ const localNameOf = (element: Element) => read<string>('Element', 'localName', e
 const rawIdOf = (element: Element) => read<string>('Element', 'id', element) ?? ''
 const attributeOf = (element: Element, name: string) => invoke<string | null>('Element', 'getAttribute', element, name) ?? null
 const hasAttribute = (element: Element, name: string) => invoke<boolean>('Element', 'hasAttribute', element, name) === true
+const hasXlinkHref = (element: Element) => invoke<boolean>('Element', 'hasAttributeNS', element, XLINK_NAMESPACE, 'href') === true
+const hasInnerText = () => nativeFunction('HTMLElement', 'innerText') !== null
 const shadowRootOf = (element: Element) => read<ShadowRoot | null>('Element', 'shadowRoot', element) ?? null
 const assignedSlotOf = (node: object) => read<Element | null>('Element', 'assignedSlot', node) ?? null
 const assignedNodesOf = (slot: Element) => invoke<Node[]>('HTMLSlotElement', 'assignedNodes', slot) ?? []
@@ -193,7 +197,7 @@ function shadowHostOf(node: unknown): Element | null {
 
 function isInteractive(element: Element): boolean {
   const tag = tagOf(element)
-  if (tag === 'a') return hasAttribute(element, 'href')
+  if (tag === 'a') return hasAttribute(element, 'href') || hasXlinkHref(element)
   if (tag === 'input') return CLICKABLE_INPUT_TYPES.has(inputTypeOf(element))
   if (INTERACTIVE_TAGS.has(tag)) return true
 
@@ -275,42 +279,50 @@ function isProtected(element: Element): boolean {
 // past MAX_PROTECTED_SCAN.
 function containsProtectedContent(element: Element): boolean {
   const charged = new Set<object>([ element ])
+  const queued = new Set<object>([ element ])
+  const optOutChecked = new Set<Element>()
   const pending: Element[] = []
   let exhausted = false
   const charge = (node: object): boolean => {
-    if (exhausted || charged.has(node)) return false
-    charged.add(node)
-    exhausted = charged.size > MAX_PROTECTED_SCAN
+    if (!charged.has(node)) {
+      charged.add(node)
+      exhausted = exhausted || charged.size > MAX_PROTECTED_SCAN
+    }
     return !exhausted
   }
 
-  // A node charged earlier has been or will be checked for opt-out itself, along with what is above it.
+  // An ancestor checked here can still be reached by the traversal, which walks its subtree.
   const optedOutAbove = (start: Element | null): boolean => {
-    for (let ancestor = start; ancestor && charge(ancestor); ancestor = assignedSlotOf(ancestor) ?? parentElementOf(ancestor)) {
-      if (isOptedOut(ancestor)) return true
+    for (let ancestor = start; ancestor && !optOutChecked.has(ancestor); ancestor = assignedSlotOf(ancestor) ?? parentElementOf(ancestor)) {
+      optOutChecked.add(ancestor)
+      if (!charge(ancestor) || isOptedOut(ancestor)) return true
     }
-    return exhausted
+    return false
+  }
+  const enqueue = (node: Node) => {
+    if (queued.has(node)) return
+    queued.add(node)
+    if (charge(node) && nodeTypeOf(node) === Node.ELEMENT_NODE) pending.push(node as Element)
   }
   const queueChildren = (parent: object) => {
-    for (let child = firstChildOf(parent); child && !exhausted; child = nextSiblingOf(child)) {
-      if (charge(child) && nodeTypeOf(child) === Node.ELEMENT_NODE) pending.push(child as Element)
-    }
+    for (let child = firstChildOf(parent); child && !exhausted; child = nextSiblingOf(child)) enqueue(child)
   }
-  // Forwarded slots are followed one assignment at a time; fallback content counts only when nothing is assigned.
+  // Forwarded slots are followed one assignment at a time. Fallback content is rendered only when
+  // nothing is assigned, but textContent always includes it.
   const queueRendered = (node: Element): boolean => {
     const root = shadowRootOf(node)
-    if (root && charge(root)) queueChildren(root)
+    if (root && !queued.has(root)) {
+      queued.add(root)
+      if (charge(root)) queueChildren(root)
+    }
     if (localNameOf(node) !== 'slot') {
       queueChildren(node)
       return exhausted
     }
-    if (optedOutAbove(assignedSlotOf(node) ?? parentElementOf(node))) return true
+    if (optedOutAbove(assignedSlotOf(node) ?? parentElementOf(node)) || exhausted) return true
     const assigned = assignedNodesOf(node)
-    if (!assigned.length) queueChildren(node)
-    for (let index = 0; index < assigned.length && !exhausted; index += 1) {
-      const assignedNode = assigned[index]
-      if (charge(assignedNode) && nodeTypeOf(assignedNode) === Node.ELEMENT_NODE) pending.push(assignedNode as Element)
-    }
+    if (!assigned.length || !hasInnerText()) queueChildren(node)
+    for (let index = 0; index < assigned.length && !exhausted; index += 1) enqueue(assigned[index])
     return exhausted
   }
 
@@ -340,8 +352,9 @@ function visibleText(element: Element): string | undefined {
   if (tag === 'input') {
     return BUTTON_INPUT_TYPES.has(inputTypeOf(element)) ? clean(read<string>('HTMLInputElement', 'value', element)) : undefined
   }
-  const rendered = isHtmlElement(element) ? read<string>('HTMLElement', 'innerText', element) : undefined
-  return clean(rendered || read<string | null>('Node', 'textContent', element))
+  // textContent also holds hidden text and unrendered slot fallback, so it stands in only where innerText does not exist.
+  if (hasInnerText()) return isHtmlElement(element) ? clean(read<string>('HTMLElement', 'innerText', element)) : undefined
+  return clean(read<string | null>('Node', 'textContent', element))
 }
 
 function idOf(element: Element): string | undefined {
@@ -353,10 +366,13 @@ function classesOf(element: Element): string[] {
   return classNamesOf(element).filter((name) => name !== NO_CAPTURE_CLASS && !SENSITIVE_TEXT.test(name))
 }
 
-function nthOfType(element: Element): number {
+function nthOfType(element: Element): number | undefined {
   const tag = tagOf(element)
   let position = 1
+  let steps = 0
   for (let sibling = previousSiblingOf(element); sibling; sibling = previousSiblingOf(sibling)) {
+    steps += 1
+    if (steps > MAX_SIBLINGS_COUNTED) return undefined
     if (isElementNode(sibling) && tagOf(sibling) === tag) position += 1
   }
   return position
@@ -368,7 +384,10 @@ function escapeTag(tag: string): string {
 
 function selectorPart(element: Element, structural: boolean): string {
   const tag = escapeTag(tagOf(element))
-  if (structural) return `${tag}:nth-of-type(${nthOfType(element)})`
+  if (structural) {
+    const position = nthOfType(element)
+    return position ? `${tag}:nth-of-type(${position})` : tag
+  }
   const elementId = idOf(element)
   const id = elementId ? `#${elementId}` : ''
   const classes = classesOf(element).slice(0, MAX_CLASSES).map((name) => `.${name}`).join('')

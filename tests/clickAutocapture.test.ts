@@ -359,7 +359,7 @@ describe('click autocapture', () => {
     expect(event.data).not.toHaveProperty('ariaLabel')
   })
 
-  it('follows forwarded slots one assignment at a time and scans fallback content only when nothing is assigned', async () => {
+  it('follows forwarded slots one assignment at a time, and counts fallback content where text comes from textContent', async () => {
     render(`
       <x-outer><span class="dx-no-capture">Jane Doe</span></x-outer>
       <x-outer><input value="Jane Doe"></x-outer>
@@ -387,11 +387,115 @@ describe('click autocapture', () => {
 
     const data = clicks().map((event) => event.data)
     expect(data).toHaveLength(5)
-    for (const index of [ 0, 1, 3 ]) {
+    for (const index of [ 0, 1, 3, 4 ]) {
       expect(data[index]).not.toHaveProperty('text')
       expect(data[index]).not.toHaveProperty('ariaLabel')
     }
-    for (const index of [ 2, 4 ]) expect(data[index]).toMatchObject({ text: 'Open', ariaLabel: 'Open' })
+    expect(data[2]).toMatchObject({ text: 'Open', ariaLabel: 'Open' })
+  })
+
+  it('never sends the fallback text of a slot with an assigned icon', async () => {
+    const renderIconButton = () => {
+      render('<x-icon-button><svg class="icon"></svg></x-icon-button>')
+      const root = document.querySelector('x-icon-button')!.attachShadow({ mode: 'open' })
+      root.innerHTML = '<button data-dx-capture-text><slot><span data-dx-no-capture>Jane Doe</span></slot></button>'
+      return root.querySelector('button')!
+    }
+    makeClient()
+    renderIconButton().dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }))
+    await flushTimers()
+    clients[0].stopAutocapture()
+    makeClient({ clicks: true, maskAllText: true })
+    renderIconButton().dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }))
+    await flushTimers()
+
+    const data = clicks().map((event) => event.data)
+    expect(data).toHaveLength(2)
+    expect(JSON.stringify(data)).not.toContain('Jane')
+  })
+
+  it('takes text only from innerText where it exists, and skips fallback content of assigned slots', async () => {
+    // Stands in for the rendered text: an icon-only button renders none, though its textContent holds the slot fallback.
+    Object.defineProperty(HTMLElement.prototype, 'innerText', {
+      configurable: true,
+      get() {
+        return this.dataset.rendered ?? this.textContent
+      },
+    })
+    try {
+      vi.resetModules()
+      const { default: FreshClient } = await import('../src/Client')
+      render(`
+        <x-icon-button><svg class="icon"></svg></x-icon-button>
+        <x-fallback><b>Visit</b></x-fallback>
+      `)
+      const iconRoot = document.querySelector('x-icon-button')!.attachShadow({ mode: 'open' })
+      iconRoot.innerHTML = '<button data-rendered=""><slot><span data-dx-no-capture>Jane Doe</span></slot></button>'
+      const fallbackRoot = document.querySelector('x-fallback')!.attachShadow({ mode: 'open' })
+      fallbackRoot.innerHTML = '<button data-rendered="Open Visit">Open <slot><input value="Jane Doe"></slot></button>'
+      const client = new FreshClient({ publicKey: 'pk_test', targetEnvironment: 'test', autocapture: { clicks: true } })
+      for (const root of [ iconRoot, fallbackRoot ]) {
+        root.querySelector('button')!.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }))
+      }
+      await flushTimers()
+      client.stopAutocapture()
+    } finally {
+      delete (HTMLElement.prototype as { innerText?: string }).innerText
+    }
+
+    const data = clicks().map((event) => event.data)
+    expect(data).toHaveLength(2)
+    expect(data[0]).not.toHaveProperty('text')
+    expect(data[1]).toMatchObject({ text: 'Open Visit' })
+    expect(JSON.stringify(data)).not.toContain('Jane')
+  })
+
+  it('walks the subtree of a shadow ancestor first reached through slot ancestry', async () => {
+    const renderCard = () => {
+      render('<button id="open" aria-label="Open Jane Doe" data-dx-capture-text>Open <x-card><b>Visit</b></x-card></button>')
+      document.querySelector('x-card')!.attachShadow({ mode: 'open' }).innerHTML = (
+        '<div><section><slot></slot><span data-dx-no-capture>Jane Doe</span></section></div>'
+      )
+    }
+    renderCard()
+    makeClient()
+    click('#open')
+    await flushTimers()
+    clients[0].stopAutocapture()
+    renderCard()
+    makeClient({ clicks: true, maskAllText: true })
+    click('#open')
+    await flushTimers()
+
+    const data = clicks().map((event) => event.data)
+    expect(data.map((element) => element.elementId)).toEqual([ 'open', 'open' ])
+    for (const element of data) {
+      expect(element).not.toHaveProperty('text')
+      expect(element).not.toHaveProperty('ariaLabel')
+    }
+  })
+
+  it('records svg links that only have xlink:href', async () => {
+    render('<svg><a id="docs" xlink:href="/docs"><text>Docs</text></a></svg>')
+    makeClient()
+    click('#docs text')
+    await flushTimers()
+
+    expect(clicks()[0].data).toMatchObject({ tagName: 'a', elementId: 'docs', href: 'http://localhost:3000/docs' })
+  })
+
+  it('leaves out the position of an element past the sibling count limit in a structural selector', async () => {
+    render(`<ul>${'<li><button>Row</button></li>'.repeat(1002)}</ul>`)
+    makeClient({ clicks: true, maskAllElementAttributes: true })
+    const buttons = document.querySelectorAll('button')
+    buttons[999].dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }))
+    buttons[1001].dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }))
+    await flushTimers()
+
+    expect(clicks().map((event) => event.data.selector)).toEqual([
+      'ul:nth-of-type(1) > li:nth-of-type(1000) > button:nth-of-type(1)',
+      'ul:nth-of-type(1) > li > button:nth-of-type(1)',
+    ])
   })
 
   it('reads forms through native accessors, so named controls cannot shadow them, in any frame', async () => {
