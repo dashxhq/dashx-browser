@@ -4,9 +4,13 @@ const NO_CAPTURE_ATTRIBUTE = 'data-dx-no-capture'
 
 const CAPTURE_ATTRIBUTE = 'data-dx-capture'
 
+const CAPTURE_TEXT_ATTRIBUTE = 'data-dx-capture-text'
+
 const INTERACTIVE_TAGS = new Set([ 'a', 'button', 'summary' ])
 
 const CLICKABLE_INPUT_TYPES = new Set([ 'button', 'submit', 'reset', 'image', 'checkbox', 'radio' ])
+
+const BUTTON_INPUT_TYPES = new Set([ 'button', 'submit', 'reset' ])
 
 const INTERACTIVE_ROLES = new Set([
   'button',
@@ -28,8 +32,72 @@ const MAX_SELECTOR_DEPTH = 5
 
 const MAX_CLASSES = 5
 
-// Card numbers and US social security numbers, with or without separators.
+// Card numbers with or without separators, and dashed US social security numbers. Undashed
+// 9-digit numbers are left alone, since ordinary order and reference numbers look the same.
 const SENSITIVE_TEXT = /\b(?:\d[ -]?){13,19}\b|\b\d{3}-\d{2}-\d{4}\b/
+
+const FIELD_TAGS = new Set([ 'input', 'select', 'textarea' ])
+
+const SENSITIVE_NAME_TOKENS = new Set([
+  'password',
+  'passwd',
+  'passcode',
+  'pwd',
+  'pin',
+  'otp',
+  'cvv',
+  'cvc',
+  'csc',
+  'ssn',
+  'secret',
+  'card',
+  'creditcard',
+  'cardnumber',
+  'ccnumber',
+  'ccnum',
+])
+
+const CARD_DETAIL_TOKENS = new Set([ 'number', 'num', 'no', 'exp', 'expiry', 'csc', 'cvc', 'cvv', 'name', 'type' ])
+
+const SENSITIVE_AUTOCOMPLETE = new Set([
+  'cc-number',
+  'cc-csc',
+  'cc-exp',
+  'cc-exp-month',
+  'cc-exp-year',
+  'cc-name',
+  'cc-given-name',
+  'cc-additional-name',
+  'cc-family-name',
+  'cc-type',
+  'one-time-code',
+  'current-password',
+  'new-password',
+])
+
+const ARIA_ROLES = new Set([
+  'alert', 'alertdialog', 'application', 'article', 'banner', 'blockquote', 'button', 'caption', 'cell',
+  'checkbox', 'code', 'columnheader', 'combobox', 'complementary', 'contentinfo', 'definition', 'deletion',
+  'dialog', 'directory', 'document', 'emphasis', 'feed', 'figure', 'form', 'generic', 'grid', 'gridcell',
+  'group', 'heading', 'img', 'image', 'insertion', 'link', 'list', 'listbox', 'listitem', 'log', 'main',
+  'mark', 'marquee', 'math', 'menu', 'menubar', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'meter',
+  'navigation', 'none', 'note', 'option', 'paragraph', 'presentation', 'progressbar', 'radio', 'radiogroup',
+  'region', 'row', 'rowgroup', 'rowheader', 'scrollbar', 'search', 'searchbox', 'separator', 'slider',
+  'spinbutton', 'status', 'strong', 'subscript', 'superscript', 'switch', 'tab', 'table', 'tablist',
+  'tabpanel', 'term', 'textbox', 'time', 'timer', 'toolbar', 'tooltip', 'tree', 'treegrid', 'treeitem',
+])
+
+const ELEMENT_TYPES = new Set([
+  'button', 'checkbox', 'color', 'date', 'datetime-local', 'email', 'file', 'hidden', 'image', 'month',
+  'number', 'password', 'radio', 'range', 'reset', 'search', 'submit', 'tel', 'text', 'time', 'url', 'week',
+])
+
+const UNCAPTURED_CONTENT = `input, select, textarea, [contenteditable], [${NO_CAPTURE_ATTRIBUTE}], .${NO_CAPTURE_CLASS}`
+
+export type ElementMasking = {
+  maskAllText?: boolean,
+  maskAllElementAttributes?: boolean,
+}
 
 export type ElementData = {
   eventType: 'click' | 'submit',
@@ -82,11 +150,53 @@ function clean(value: string | null | undefined): string | undefined {
   return text.slice(0, MAX_TEXT_LENGTH)
 }
 
-// An input's value is what was typed, except on a button, where it is the label.
+function nameTokens(value: string): string[] {
+  return value
+    .replace(/([a-z\d])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .replace(/([a-z])(\d)/gi, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z\d]+/)
+    .filter(Boolean)
+}
+
+// Whole words, so `discard-changes` is not a card field.
+function hasSensitiveName(value: string | null): boolean {
+  const words = nameTokens(value ?? '')
+  return words.some((word, index) => SENSITIVE_NAME_TOKENS.has(word)
+    || (word === 'cc' && CARD_DETAIL_TOKENS.has(words[index + 1] ?? ''))
+    || (word === 'social' && words[index + 1] === 'security'))
+}
+
+function isSensitiveField(element: Element): boolean {
+  if (!FIELD_TAGS.has(element.tagName.toLowerCase())) return false
+
+  const autocomplete = (element.getAttribute('autocomplete') ?? '').toLowerCase().split(/\s+/)
+  return autocomplete.some((token) => SENSITIVE_AUTOCOMPLETE.has(token))
+    || hasSensitiveName(element.getAttribute('name'))
+    || hasSensitiveName(element.id)
+}
+
+function hidesContent(element: Element): boolean {
+  if (isOptedOut(element)) return true
+  const tag = element.tagName.toLowerCase()
+  if (tag === 'input') return !BUTTON_INPUT_TYPES.has((element as HTMLInputElement).type)
+  if (tag === 'select' || tag === 'textarea') return true
+  return element.getAttribute('contenteditable') !== 'false'
+}
+
+// innerText would serialize an opted-out or typed-into descendant along with the label.
+function containsHiddenContent(element: Element): boolean {
+  return Array.from(element.querySelectorAll(UNCAPTURED_CONTENT)).some(hidesContent)
+}
+
+// A field's value is what was typed, and a select's text is every option, so neither is recorded.
 function visibleText(element: Element): string | undefined {
-  if (element.tagName.toLowerCase() === 'input') {
+  const tag = element.tagName.toLowerCase()
+  if (tag === 'select' || tag === 'textarea') return undefined
+  if (tag === 'input') {
     const input = element as HTMLInputElement
-    return [ 'button', 'submit', 'reset' ].includes(input.type) ? clean(input.value) : undefined
+    return BUTTON_INPUT_TYPES.has(input.type) ? clean(input.value) : undefined
   }
   if ((element as HTMLElement).isContentEditable) return undefined
 
@@ -97,26 +207,42 @@ function classesOf(element: Element): string[] {
   return Array.from(element.classList).filter((name) => name !== NO_CAPTURE_CLASS)
 }
 
-function selectorPart(element: Element): string {
+function nthOfType(element: Element): number {
+  const siblings = element.parentNode ? Array.from(element.parentNode.children) : [ element ]
+  return siblings.filter((sibling) => sibling.tagName === element.tagName).indexOf(element) + 1
+}
+
+function selectorPart(element: Element, structural: boolean): string {
   const tag = element.tagName.toLowerCase()
+  if (structural) return `${tag}:nth-of-type(${nthOfType(element)})`
   const id = element.id ? `#${element.id}` : ''
   const classes = classesOf(element).slice(0, MAX_CLASSES).map((name) => `.${name}`).join('')
   return `${tag}${id}${classes}`
 }
 
-function selectorFor(path: Element[], start: number): string {
+function selectorFor(path: Element[], start: number, structural: boolean): string {
   return path
     .slice(start, start + MAX_SELECTOR_DEPTH)
     .filter((element) => element.tagName.toLowerCase() !== 'html' && element.tagName.toLowerCase() !== 'body')
-    .map(selectorPart)
+    .map((element) => selectorPart(element, structural))
     .reverse()
     .join(' > ')
+}
+
+function knownRole(element: Element): string | undefined {
+  const roles = (element.getAttribute('role') ?? '').toLowerCase().split(/\s+/).filter((role) => ARIA_ROLES.has(role))
+  return roles.length ? roles.join(' ') : undefined
+}
+
+function knownType(element: Element): string | undefined {
+  const type = element.getAttribute('type')?.trim().toLowerCase()
+  return type && ELEMENT_TYPES.has(type) ? type : undefined
 }
 
 function dataAttributesOf(element: Element): Record<string, string> | undefined {
   const attributes: Record<string, string> = {}
   for (const { name, value } of Array.from(element.attributes)) {
-    if (!name.startsWith('data-') || name === CAPTURE_ATTRIBUTE) continue
+    if (!name.startsWith('data-') || name === CAPTURE_ATTRIBUTE || name === CAPTURE_TEXT_ATTRIBUTE) continue
     const cleaned = clean(value)
     if (cleaned) attributes[name] = cleaned
   }
@@ -128,24 +254,30 @@ function describe(
   path: Element[],
   index: number,
   eventType: ElementData['eventType'],
-  text: string | undefined,
   maskUrl: (_url: string) => string,
+  masking: ElementMasking,
 ): ElementData {
-  const href = element.tagName.toLowerCase() === 'a' ? (element as HTMLAnchorElement).href : ''
-  const classes = classesOf(element)
+  // The text opt-in counts on the clicked element only: on a container it would also expose text rendered into it later.
+  const textOptIn = eventType === 'click' && element.hasAttribute(CAPTURE_TEXT_ATTRIBUTE)
+  const keepLabel = !isSensitiveField(element) && (!masking.maskAllText || textOptIn)
+  const keepText = keepLabel && eventType === 'click' && !(masking.maskAllText && containsHiddenContent(element))
+  // Ids and classes are often built from record data, so masked elements are described by structure alone.
+  const keepAttributes = !masking.maskAllElementAttributes
+  const href = keepAttributes && element.tagName.toLowerCase() === 'a' ? (element as HTMLAnchorElement).href : ''
+  const classes = keepAttributes ? classesOf(element) : []
   const data: ElementData = {
     eventType,
     tagName: element.tagName.toLowerCase(),
-    text,
+    text: keepText ? visibleText(element) : undefined,
     href: href && !href.startsWith('javascript:') ? maskUrl(href) : undefined,
-    elementId: element.id || undefined,
-    name: clean(element.getAttribute('name')),
-    role: clean(element.getAttribute('role')),
-    type: clean(element.getAttribute('type')),
-    ariaLabel: clean(element.getAttribute('aria-label') ?? element.getAttribute('title')),
+    elementId: keepAttributes ? element.id || undefined : undefined,
+    name: keepAttributes ? clean(element.getAttribute('name')) : undefined,
+    role: keepAttributes ? clean(element.getAttribute('role')) : knownRole(element),
+    type: keepAttributes ? clean(element.getAttribute('type')) : knownType(element),
+    ariaLabel: keepLabel ? clean(element.getAttribute('aria-label') ?? element.getAttribute('title')) : undefined,
     classes: classes.length ? classes.slice(0, MAX_CLASSES) : undefined,
-    dataAttributes: dataAttributesOf(element),
-    selector: selectorFor(path, index),
+    dataAttributes: keepAttributes ? dataAttributesOf(element) : undefined,
+    selector: selectorFor(path, index, !keepAttributes),
   }
 
   return Object.fromEntries(Object.entries(data).filter(([ , value ]) => value !== undefined)) as ElementData
@@ -153,7 +285,11 @@ function describe(
 
 // The nearest interactive element that was clicked, or `null` for a click on nothing
 // interactive or inside an opted-out subtree.
-export function describeClick(event: Event, maskUrl: (_url: string) => string): ElementData | null {
+export function describeClick(
+  event: Event,
+  maskUrl: (_url: string) => string,
+  masking: ElementMasking = {},
+): ElementData | null {
   const path = elementPath(event)
   if (path.some(isOptedOut)) return null
 
@@ -161,12 +297,16 @@ export function describeClick(event: Event, maskUrl: (_url: string) => string): 
   if (index === -1) return null
 
   const element = path[index]
-  return describe(element, path, index, 'click', visibleText(element), maskUrl)
+  return describe(element, path, index, 'click', maskUrl, masking)
 }
 
-export function describeSubmit(event: Event, maskUrl: (_url: string) => string): ElementData | null {
+export function describeSubmit(
+  event: Event,
+  maskUrl: (_url: string) => string,
+  masking: ElementMasking = {},
+): ElementData | null {
   const path = elementPath(event)
   if (!(path[0] instanceof HTMLFormElement) || path.some(isOptedOut)) return null
 
-  return describe(path[0], path, 0, 'submit', undefined, maskUrl)
+  return describe(path[0], path, 0, 'submit', maskUrl, masking)
 }

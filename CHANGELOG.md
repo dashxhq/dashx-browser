@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **`maskAllText` and `maskAllElementAttributes` autocapture options leave element details out of click events.** `maskAllText` leaves out `text` and `ariaLabel`, except on a clicked element marked `data-dx-capture-text`, whose text is still checked for card and social security numbers and is dropped when the element contains a field, an editable region or opted-out content. `maskAllElementAttributes` leaves out `elementId`, `classes`, `href`, `name` and `dataAttributes`, makes `selector` structural (`section:nth-of-type(1) > a:nth-of-type(2)`, no ids or classes), and keeps `role` and `type` only when they are standard values. Both are off by default: `autocapture: { clicks: true, maskAllText: true }`. They cover element fields only: page context (`url`, `path`, `title`, `referrer`, `campaign`) is still controlled by `maskPersonalDataProperties` and `beforeSend`.
+
+### Changed
+
+- **Click capture never records the label of a field named like a card, password or one-time-code field, or the text of a `select` or `textarea`.** A field whose `name` or `id` contains a word such as `card`, `cc` `number`, `password`, `passcode`, `pin`, `otp`, `cvv` or `ssn`, or whose `autocomplete` is a card, one-time-code or password value, now has no `text`, `ariaLabel` or `title`, and a `select` or `textarea` marked `data-dx-capture` no longer records its options or contents.
+
 ## 0.15.2
 
 ### Fixed

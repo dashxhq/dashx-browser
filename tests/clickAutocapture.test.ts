@@ -181,6 +181,215 @@ describe('click autocapture', () => {
     expect(data[4]).toMatchObject({ text: 'Go' })
   })
 
+  it('never records the label of a field named like a card, password or one-time code field', async () => {
+    const sensitive = [
+      'cc_number', 'ccNumber', 'CCNumber', 'otp_code', 'otp', 'pin', 'cvv', 'ssn', 'password', 'newPassword2',
+      'passcode', 'card_number', 'social_security_number',
+    ]
+    const ordinary = [ 'discard-changes', 'spinner', 'cc-recipients', 'shipping' ]
+    render([ ...sensitive, ...ordinary ]
+      .map((name) => `<input id="f-${name}" type="submit" name="${name}" value="Label ${name}" aria-label="Aria ${name}">`)
+      .join(''))
+    makeClient()
+    for (const name of [ ...sensitive, ...ordinary ]) click(`#f-${name}`)
+    await flushTimers()
+
+    const data = clicks().map((event) => event.data)
+    expect(data.map((element) => element.elementId)).toEqual([ ...sensitive, ...ordinary ].map((name) => `f-${name}`))
+    for (const element of data.slice(0, sensitive.length)) {
+      expect(element).not.toHaveProperty('text')
+      expect(element).not.toHaveProperty('ariaLabel')
+    }
+    for (const [ index, name ] of ordinary.entries()) {
+      expect(data[sensitive.length + index]).toMatchObject({ text: `Label ${name}`, ariaLabel: `Aria ${name}` })
+    }
+  })
+
+  it('judges fields by their id and standard autocomplete values, and never records a select or textarea', async () => {
+    render(`
+      <input id="userPin" type="button" value="Jane Doe">
+      <input id="csc" type="button" autocomplete="cc-csc" value="Jane Doe">
+      <input id="new" type="button" autocomplete="section-a new-password" value="Jane Doe" title="Jane Doe">
+      <input id="saveCard" type="checkbox" aria-label="Jane Doe">
+      <select id="patient" data-dx-capture><option>Jane Doe</option></select>
+      <textarea id="notes" data-dx-capture>Jane Doe</textarea>
+      <input id="save" type="submit" value="Save">
+    `)
+    makeClient()
+    for (const id of [ 'userPin', 'csc', 'new', 'saveCard', 'patient', 'notes', 'save' ]) click(`#${id}`)
+    await flushTimers()
+
+    const data = clicks().map((event) => event.data)
+    expect(data.map((element) => element.elementId)).toEqual([ 'userPin', 'csc', 'new', 'saveCard', 'patient', 'notes', 'save' ])
+    expect(JSON.stringify(data)).not.toContain('Jane Doe')
+    expect(data[6]).toMatchObject({ text: 'Save' })
+  })
+
+  it('leaves 9-digit numbers without dashes alone', async () => {
+    render('<button id="order">Order 123456789</button>')
+    makeClient()
+    click('#order')
+    await flushTimers()
+
+    expect(clicks()[0].data).toMatchObject({ text: 'Order 123456789' })
+  })
+
+  it('leaves out text, aria-label and title with maskAllText', async () => {
+    render(`
+      <ul class="patients">
+        <li><button id="open" class="row" aria-label="Open Jane Doe">Jane Doe, 12 Elm St</button></li>
+        <li><a id="profile" href="/patients/1" title="Jane Doe"><svg></svg></a></li>
+      </ul>
+    `)
+    makeClient({ clicks: true, maskAllText: true })
+    click('#open')
+    click('#profile svg')
+    await flushTimers()
+
+    const data = clicks().map((event) => event.data)
+    expect(data[0]).toEqual({
+      eventType: 'click',
+      tagName: 'button',
+      elementId: 'open',
+      classes: [ 'row' ],
+      selector: 'ul.patients > li > button#open.row',
+      path: '/start',
+    })
+    expect(data[1]).toMatchObject({ tagName: 'a', elementId: 'profile', href: 'http://localhost:3000/patients/1' })
+    expect(JSON.stringify(data)).not.toMatch(/Jane|Elm/)
+  })
+
+  it('keeps the text of a clicked element marked data-dx-capture-text under maskAllText, still without card numbers', async () => {
+    render(`
+      <section data-dx-capture-text><button id="name">Jane Doe</button></section>
+      <button id="book" data-dx-capture-text><span>Book now</span></button>
+      <button id="close" data-dx-capture-text aria-label="Close"><svg></svg></button>
+      <button id="card" data-dx-capture-text>Pay with 4242 4242 4242 4242</button>
+    `)
+    makeClient({ clicks: true, maskAllText: true })
+    click('#name')
+    click('#book span')
+    click('#close svg')
+    click('#card')
+    await flushTimers()
+
+    const data = clicks().map((event) => event.data)
+    expect(data.map((element) => element.elementId)).toEqual([ 'name', 'book', 'close', 'card' ])
+    expect(data[0]).not.toHaveProperty('text')
+    expect(data[1]).toMatchObject({ text: 'Book now' })
+    expect(data[1]).not.toHaveProperty('dataAttributes')
+    expect(data[2]).toMatchObject({ ariaLabel: 'Close' })
+    expect(data[3]).not.toHaveProperty('text')
+    expect(JSON.stringify(data)).not.toMatch(/Jane|4242/)
+  })
+
+  it('drops the text of an opted-in element holding a field or opted-out content, and never restores a form label', async () => {
+    render(`
+      <div id="note" data-dx-capture data-dx-capture-text><span>Add note</span><textarea>Jane Doe</textarea></div>
+      <div id="masked" data-dx-capture data-dx-capture-text><span>Patient</span><span data-dx-no-capture>Jane Doe</span></div>
+      <div id="editor" data-dx-capture data-dx-capture-text><span>Edit</span><div contenteditable>Jane Doe</div></div>
+      <button id="ok" data-dx-capture-text><input type="button" value="Inner">OK</button>
+      <form id="intake" data-dx-capture-text title="Intake for Jane Doe"></form>
+    `)
+    makeClient({ clicks: true, maskAllText: true })
+    click('#note span')
+    click('#masked span')
+    click('#editor span')
+    click('#ok')
+    document.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flushTimers()
+
+    const data = clicks().map((event) => event.data)
+    expect(data.map((element) => element.elementId)).toEqual([ 'note', 'masked', 'editor', 'ok', 'intake' ])
+    for (const element of data.slice(0, 3)) expect(element).not.toHaveProperty('text')
+    expect(data[3]).toMatchObject({ text: 'OK' })
+    expect(data[4]).not.toHaveProperty('ariaLabel')
+    expect(JSON.stringify(data)).not.toContain('Jane')
+  })
+
+  it('describes elements by structure alone with maskAllElementAttributes', async () => {
+    render(`
+      <section id="case-jane-doe" class="patient-p-123">
+        <p>Intro</p>
+        <a id="report-jane" class="link-jane" href="/reports/jane-doe?signature=abc" name="jane" data-patient-id="p-123" role="menuitem bogus">Report</a>
+        <a href="/other" role="jane-doe" type="jane">Other</a>
+      </section>
+      <form id="intake-jane" name="jane-intake" data-patient-id="p-123"><button type="Button">Send</button></form>
+    `)
+    makeClient({ clicks: true, maskAllElementAttributes: true })
+    click('#report-jane')
+    click('a[href="/other"]')
+    click('form button')
+    document.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flushTimers()
+
+    expect(clicks().map((event) => event.data)).toEqual([
+      {
+        eventType: 'click',
+        tagName: 'a',
+        text: 'Report',
+        role: 'menuitem',
+        selector: 'section:nth-of-type(1) > a:nth-of-type(1)',
+        path: '/start',
+      },
+      { eventType: 'click', tagName: 'a', text: 'Other', selector: 'section:nth-of-type(1) > a:nth-of-type(2)', path: '/start' },
+      {
+        eventType: 'click',
+        tagName: 'button',
+        text: 'Send',
+        type: 'button',
+        selector: 'form:nth-of-type(1) > button:nth-of-type(1)',
+        path: '/start',
+      },
+      { eventType: 'submit', tagName: 'form', selector: 'form:nth-of-type(1)', path: '/start' },
+    ])
+  })
+
+  it('sends no element text or identifiers with both masks on', async () => {
+    render(`
+      <main>
+        <section id="case-jane-doe" class="patient-p-123 dynamic-row">
+          <div class="card-jane"><button id="book-jane" class="btn-jane" aria-label="Book for Jane Doe" type="button">Book Jane Doe</button></div>
+        </section>
+      </main>
+    `)
+    makeClient({ clicks: true, maskAllText: true, maskAllElementAttributes: true })
+    click('#book-jane')
+    await flushTimers()
+
+    const [ event ] = clicks()
+    expect(event.event).toBe('$autocapture')
+    expect(event.data).toEqual({
+      eventType: 'click',
+      tagName: 'button',
+      type: 'button',
+      selector: 'main:nth-of-type(1) > section:nth-of-type(1) > div:nth-of-type(1) > button:nth-of-type(1)',
+      path: '/start',
+    })
+    expect(JSON.stringify(event)).not.toMatch(/jane|p-123|dynamic-row/i)
+  })
+
+  it('keeps text and attributes when the masking options are unset', async () => {
+    render('<a id="docs" class="link" href="/docs" name="docs" aria-label="Docs" data-section="help">Read the docs</a>')
+    makeClient()
+    click('#docs')
+    await flushTimers()
+
+    expect(clicks()[0].data).toEqual({
+      eventType: 'click',
+      tagName: 'a',
+      text: 'Read the docs',
+      href: 'http://localhost:3000/docs',
+      elementId: 'docs',
+      name: 'docs',
+      ariaLabel: 'Docs',
+      classes: [ 'link' ],
+      dataAttributes: { 'data-section': 'help' },
+      selector: 'a#docs.link',
+      path: '/start',
+    })
+  })
+
   it('records form submits without their contents', async () => {
     render('<form id="signup" name="signup"><input name="email" value="person@example.test"></form>')
     makeClient()

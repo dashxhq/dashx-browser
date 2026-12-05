@@ -1,11 +1,13 @@
 import { describeClick, describeSubmit } from './elements'
-import type { ElementData } from './elements'
+import type { ElementData, ElementMasking } from './elements'
 import type { PageContext } from './EventQueue'
 
 export type AutocaptureOptions = {
   pageviews?: boolean,
   pageleave?: boolean,
   clicks?: boolean,
+  maskAllText?: boolean,
+  maskAllElementAttributes?: boolean,
 }
 
 export type Capture = (_event: string, _data: Record<string, unknown>, _page: PageContext) => void
@@ -72,6 +74,10 @@ export function startAutocapture(
   const pageviews = options.pageviews ?? true
   const pageleave = options.pageleave ?? true
   const clicks = options.clicks ?? false
+  const masking: ElementMasking = {
+    maskAllText: options.maskAllText ?? false,
+    maskAllElementAttributes: options.maskAllElementAttributes ?? false,
+  }
 
   let page = pageContext(document.referrer, maskUrl)
   let key = pageKey(window.location)
@@ -131,9 +137,9 @@ export function startAutocapture(
     capture(AUTOCAPTURE_EVENT, { ...element, path: current.path }, current)
   }
 
-  const onClick = (event: MouseEvent) => captureElement(describeClick(event, maskUrl))
+  const onClick = (event: MouseEvent) => captureElement(describeClick(event, maskUrl, masking))
 
-  const onSubmit = (event: SubmitEvent) => captureElement(describeSubmit(event, maskUrl))
+  const onSubmit = (event: SubmitEvent) => captureElement(describeSubmit(event, maskUrl, masking))
 
   const onPageHide = () => {
     leave()
