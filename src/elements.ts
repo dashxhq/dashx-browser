@@ -39,10 +39,16 @@ const SHADOW_BOUNDARY = ' >>> '
 // alone, since ordinary order and reference numbers look the same.
 const SENSITIVE_TEXT = /(?:^|\D)\d(?:[ -]?\d){12,18}(?!\d)|(?:^|\D)\d{3}-\d{2}-\d{4}(?!\d)/
 
-// A UUID's last groups can look like a dashed card number, so whole UUIDs are blanked first.
-const UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi
+// A UUID's last groups can look like a dashed card number, so UUIDs are blanked first, matched
+// by hex boundaries so `row_<uuid>` counts. One whose first three groups are all digits is left
+// in, since it could hide a card number.
+const UUID = /(^|[^0-9a-f])([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![0-9a-f])/gi
 
-const containsSensitiveNumber = (value: string) => SENSITIVE_TEXT.test(value.replace(UUID, ' '))
+const blankUuids = (value: string) => value.replace(UUID, (match: string, before: string, uuid: string) => (
+  /^[\d-]{18}/.test(uuid) ? match : `${before} `
+))
+
+const containsSensitiveNumber = (value: string) => SENSITIVE_TEXT.test(blankUuids(value))
 
 const FIELD_TAGS = new Set([ 'input', 'select', 'textarea' ])
 

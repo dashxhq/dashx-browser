@@ -669,9 +669,15 @@ describe('click autocapture', () => {
       <button id="ticket">Ticket 123-45-67890</button>
       <section id="row_4242424242424242"><button id="inner" class="item x_4242424242424242">Open</button></section>
       <button id="550e8400-e29b-41d4-a716-446655440000">Row</button>
+      <button id="row_550e8400-e29b-41d4-a716-446655440000" class="x 550e8400-e29b-41d4-a716-446655440000_row">_550e8400-e29b-41d4-a716-446655440000</button>
+      <button id="digits" aria-label="42424242-4242-4242-a716-446655440000">Go</button>
     `)
     makeClient()
-    for (const id of [ 'ssn', 'card', 'spaced', 'ref-1234-1234-1234-1234', 'long', 'ticket', 'inner', '550e8400-e29b-41d4-a716-446655440000' ]) {
+    const ids = [
+      'ssn', 'card', 'spaced', 'ref-1234-1234-1234-1234', 'long', 'ticket', 'inner',
+      '550e8400-e29b-41d4-a716-446655440000', 'row_550e8400-e29b-41d4-a716-446655440000', 'digits',
+    ]
+    for (const id of ids) {
       click(`[id="${id}"]`)
     }
     await flushTimers()
@@ -687,6 +693,12 @@ describe('click autocapture', () => {
     expect(data[6].selector).not.toContain('4242')
     expect(data[7]).toMatchObject({ elementId: '550e8400-e29b-41d4-a716-446655440000' })
     expect(data[7].selector).toContain('#550e8400-e29b-41d4-a716-446655440000')
+    expect(data[8]).toMatchObject({
+      elementId: 'row_550e8400-e29b-41d4-a716-446655440000',
+      classes: [ 'x', '550e8400-e29b-41d4-a716-446655440000_row' ],
+      text: '_550e8400-e29b-41d4-a716-446655440000',
+    })
+    expect(data[9]).not.toHaveProperty('ariaLabel')
     expect(JSON.stringify(data.slice(0, 7))).not.toMatch(/6789"|4242"|4242 4242/)
   })
 
