@@ -39,6 +39,11 @@ const SHADOW_BOUNDARY = ' >>> '
 // alone, since ordinary order and reference numbers look the same.
 const SENSITIVE_TEXT = /(?:^|\D)\d(?:[ -]?\d){12,18}(?!\d)|(?:^|\D)\d{3}-\d{2}-\d{4}(?!\d)/
 
+// A UUID's last groups can look like a dashed card number, so whole UUIDs are blanked first.
+const UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi
+
+const containsSensitiveNumber = (value: string) => SENSITIVE_TEXT.test(value.replace(UUID, ' '))
+
 const FIELD_TAGS = new Set([ 'input', 'select', 'textarea' ])
 
 const SENSITIVE_NAME_TOKENS = new Set([
@@ -229,7 +234,7 @@ function elementPath(event: Event): Element[] {
 // Every recorded free-text value passes through here, so none can skip the sensitive-number check.
 function clean(value: string | null | undefined): string | undefined {
   const text = value?.replace(/\s+/g, ' ').trim()
-  if (!text || SENSITIVE_TEXT.test(text)) return undefined
+  if (!text || containsSensitiveNumber(text)) return undefined
   return text.slice(0, MAX_TEXT_LENGTH)
 }
 
@@ -360,11 +365,11 @@ function visibleText(element: Element): string | undefined {
 
 function idOf(element: Element): string | undefined {
   const id = rawIdOf(element)
-  return id && !SENSITIVE_TEXT.test(id) ? id : undefined
+  return id && !containsSensitiveNumber(id) ? id : undefined
 }
 
 function classesOf(element: Element): string[] {
-  return classNamesOf(element).filter((name) => name !== NO_CAPTURE_CLASS && !SENSITIVE_TEXT.test(name))
+  return classNamesOf(element).filter((name) => name !== NO_CAPTURE_CLASS && !containsSensitiveNumber(name))
 }
 
 function nthOfType(element: Element): number | undefined {

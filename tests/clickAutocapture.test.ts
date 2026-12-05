@@ -667,9 +667,13 @@ describe('click autocapture', () => {
       <button id="ref-1234-1234-1234-1234">Ref</button>
       <button id="long">Ref 12345678901234567890</button>
       <button id="ticket">Ticket 123-45-67890</button>
+      <section id="row_4242424242424242"><button id="inner" class="item x_4242424242424242">Open</button></section>
+      <button id="550e8400-e29b-41d4-a716-446655440000">Row</button>
     `)
     makeClient()
-    for (const id of [ 'ssn', 'card', 'spaced', 'ref-1234-1234-1234-1234', 'long', 'ticket' ]) click(`[id="${id}"]`)
+    for (const id of [ 'ssn', 'card', 'spaced', 'ref-1234-1234-1234-1234', 'long', 'ticket', 'inner', '550e8400-e29b-41d4-a716-446655440000' ]) {
+      click(`[id="${id}"]`)
+    }
     await flushTimers()
 
     const data = clicks().map((event) => event.data)
@@ -679,7 +683,11 @@ describe('click autocapture', () => {
     expect(data[3]).not.toHaveProperty('elementId')
     expect(data[4]).toMatchObject({ text: 'Ref 12345678901234567890' })
     expect(data[5]).toMatchObject({ text: 'Ticket 123-45-67890' })
-    expect(JSON.stringify(data)).not.toMatch(/6789"|4242"|4242 4242/)
+    expect(data[6]).toMatchObject({ elementId: 'inner', classes: [ 'item' ] })
+    expect(data[6].selector).not.toContain('4242')
+    expect(data[7]).toMatchObject({ elementId: '550e8400-e29b-41d4-a716-446655440000' })
+    expect(data[7].selector).toContain('#550e8400-e29b-41d4-a716-446655440000')
+    expect(JSON.stringify(data.slice(0, 7))).not.toMatch(/6789"|4242"|4242 4242/)
   })
 
   it('leaves out text, aria-label and title with maskAllText', async () => {

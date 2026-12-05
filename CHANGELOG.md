@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- **Card and social security numbers next to letters are dropped.** The number check needed a word boundary, so a number written directly against letters or underscores, such as `SSN123-45-6789` or `card_4242424242424242`, was recorded. It now only needs the number to stand apart from other digits, in visible text, button values, `aria-label`, `title`, `name`, `data-*` values, ids and class names. Undashed 9-digit numbers are still left alone.
+- **Card and social security numbers next to letters are dropped.** The number check needed a word boundary, so a number written directly against letters or underscores, such as `SSN123-45-6789` or `card_4242424242424242`, was recorded. It now only needs the number to stand apart from other digits, in visible text, button values, `aria-label`, `title`, `name`, `data-*` values, ids and class names. Undashed 9-digit numbers and UUIDs are still left alone.
 
 ## 0.16.0
 
