@@ -307,8 +307,8 @@ function containsProtectedContent(element: Element): boolean {
   const queueChildren = (parent: object) => {
     for (let child = firstChildOf(parent); child && !exhausted; child = nextSiblingOf(child)) enqueue(child)
   }
-  // Forwarded slots are followed one assignment at a time. Fallback content is rendered only when
-  // nothing is assigned, but textContent always includes it.
+  // Forwarded slots are followed one assignment at a time. Fallback content is always scanned:
+  // textContent includes it, and so does innerText on an element that is not rendered.
   const queueRendered = (node: Element): boolean => {
     const root = shadowRootOf(node)
     if (root && !queued.has(root)) {
@@ -321,7 +321,7 @@ function containsProtectedContent(element: Element): boolean {
     }
     if (optedOutAbove(assignedSlotOf(node) ?? parentElementOf(node)) || exhausted) return true
     const assigned = assignedNodesOf(node)
-    if (!assigned.length || !hasInnerText()) queueChildren(node)
+    queueChildren(node)
     for (let index = 0; index < assigned.length && !exhausted; index += 1) enqueue(assigned[index])
     return exhausted
   }

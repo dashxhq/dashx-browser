@@ -414,8 +414,8 @@ describe('click autocapture', () => {
     expect(JSON.stringify(data)).not.toContain('Jane')
   })
 
-  it('takes text only from innerText where it exists, and skips fallback content of assigned slots', async () => {
-    // Stands in for the rendered text: an icon-only button renders none, though its textContent holds the slot fallback.
+  it('takes text only from innerText where it exists, and checks slot fallback even when something is assigned', async () => {
+    // Stands in for innerText: without data-rendered it returns raw text, as browsers do for a button that is not rendered.
     Object.defineProperty(HTMLElement.prototype, 'innerText', {
       configurable: true,
       get() {
@@ -430,7 +430,7 @@ describe('click autocapture', () => {
         <x-fallback><b>Visit</b></x-fallback>
       `)
       const iconRoot = document.querySelector('x-icon-button')!.attachShadow({ mode: 'open' })
-      iconRoot.innerHTML = '<button data-rendered=""><slot><span data-dx-no-capture>Jane Doe</span></slot></button>'
+      iconRoot.innerHTML = '<button><slot><span data-dx-no-capture>Jane Doe</span></slot></button>'
       const fallbackRoot = document.querySelector('x-fallback')!.attachShadow({ mode: 'open' })
       fallbackRoot.innerHTML = '<button data-rendered="Open Visit">Open <slot><input value="Jane Doe"></slot></button>'
       const client = new FreshClient({ publicKey: 'pk_test', targetEnvironment: 'test', autocapture: { clicks: true } })
@@ -446,7 +446,7 @@ describe('click autocapture', () => {
     const data = clicks().map((event) => event.data)
     expect(data).toHaveLength(2)
     expect(data[0]).not.toHaveProperty('text')
-    expect(data[1]).toMatchObject({ text: 'Open Visit' })
+    expect(data[1]).not.toHaveProperty('text')
     expect(JSON.stringify(data)).not.toContain('Jane')
   })
 
