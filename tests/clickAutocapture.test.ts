@@ -41,9 +41,9 @@ async function flushTimers(): Promise<void> {
 // jsdom has no isContentEditable; browsers resolve it from the nearest contenteditable value.
 const nativeContentEditable = 'isContentEditable' in HTMLElement.prototype
 
-beforeAll(() => {
-  if (nativeContentEditable) return
-  Object.defineProperty(HTMLElement.prototype, 'isContentEditable', {
+function shimContentEditable(prototype: HTMLElement): void {
+  if ('isContentEditable' in prototype) return
+  Object.defineProperty(prototype, 'isContentEditable', {
     configurable: true,
     get() {
       for (let node: Element | null = this; node; node = node.parentElement) {
@@ -54,7 +54,9 @@ beforeAll(() => {
       return false
     },
   })
-})
+}
+
+beforeAll(() => shimContentEditable(HTMLElement.prototype))
 
 afterAll(() => {
   if (!nativeContentEditable) delete (HTMLElement.prototype as { isContentEditable?: boolean }).isContentEditable
@@ -203,9 +205,9 @@ describe('click autocapture', () => {
     expect(data[4]).toMatchObject({ text: 'Go' })
   })
 
-  it('sends no text from a clickable holding opted-out content, a field or an editable region', async () => {
+  it('sends no text or aria-label from a clickable holding opted-out content, a field or an editable region', async () => {
     render(`
-      <button id="pay">Pay <span class="dx-no-capture">Jane Doe</span></button>
+      <button id="pay" aria-label="Pay Jane Doe" title="Jane Doe">Pay <span class="dx-no-capture">Jane Doe</span></button>
       <button id="save"><b>Sa</b>ve <span data-dx-no-capture>Jane Doe</span><div>now</div></button>
       <div role="button" id="edit">Edit <span contenteditable>Jane Doe</span></div>
       <div role="button" id="pick">Pick <select><option>Jane Doe</option></select></div>
@@ -223,7 +225,7 @@ describe('click autocapture', () => {
     expect(JSON.stringify(data)).not.toMatch(/Jane|4242/)
   })
 
-  it('sends no text when a descendant is slotted into an opted-out wrapper inside a shadow root', async () => {
+  it('sends no text or aria-label when a descendant is slotted into an opted-out wrapper inside a shadow root', async () => {
     const renderSlotted = () => {
       render('<button id="slotted" data-dx-capture-text aria-label="Open Jane Doe"><x-wrap><span>Jane Doe</span></x-wrap></button>')
       document.querySelector('x-wrap')!.attachShadow({ mode: 'open' }).innerHTML = '<div data-dx-no-capture><slot></slot></div>'
@@ -240,10 +242,89 @@ describe('click autocapture', () => {
 
     const data = clicks().map((event) => event.data)
     expect(data.map((element) => element.elementId)).toEqual([ 'slotted', 'slotted' ])
-    expect(data[0]).not.toHaveProperty('text')
-    expect(data[0]).toMatchObject({ ariaLabel: 'Open Jane Doe' })
-    expect(data[1]).not.toHaveProperty('text')
-    expect(data[1]).not.toHaveProperty('ariaLabel')
+    for (const element of data) {
+      expect(element).not.toHaveProperty('text')
+      expect(element).not.toHaveProperty('ariaLabel')
+    }
+  })
+
+  it('sends no text or aria-label for content slotted into a clickable inside a shadow root', async () => {
+    render(`
+      <x-shell id="opted"><span class="dx-no-capture">Jane Doe</span></x-shell>
+      <x-shell id="field"><input value="Jane Doe"></x-shell>
+      <x-shell id="plain"><b>Visit</b></x-shell>
+    `)
+    const roots = Array.from(document.querySelectorAll('x-shell')).map((host) => {
+      const root = host.attachShadow({ mode: 'open' })
+      root.innerHTML = '<button aria-label="Open">Open <span><slot></slot></span></button>'
+      return root
+    })
+    makeClient()
+    for (const root of roots) root.querySelector('button')!.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }))
+    await flushTimers()
+
+    const data = clicks().map((event) => event.data)
+    expect(data).toHaveLength(3)
+    for (const element of data.slice(0, 2)) {
+      expect(element).not.toHaveProperty('text')
+      expect(element).not.toHaveProperty('ariaLabel')
+    }
+    expect(data[2]).toMatchObject({ text: 'Open', ariaLabel: 'Open' })
+  })
+
+  it('charges shared slot ancestry once against the scan budget', async () => {
+    render(`<button id="many" aria-label="Open">Open <x-list>${'<span></span>'.repeat(1500)}</x-list></button>`)
+    document.querySelector('x-list')!.attachShadow({ mode: 'open' }).innerHTML = '<div><div><div><slot></slot></div></div></div>'
+    makeClient()
+    click('#many')
+    await flushTimers()
+
+    expect(clicks()[0].data).toMatchObject({ text: 'Open', ariaLabel: 'Open' })
+  })
+
+  it('sends no text or aria-label for a clicked element that is itself editable', async () => {
+    render(`
+      <div contenteditable>
+        <input id="value" type="button" value="Jane Doe" aria-label="Jane Doe">
+        <button id="opted" data-dx-capture-text title="Jane Doe">Jane Doe</button>
+      </div>
+    `)
+    makeClient()
+    click('#value')
+    click('#opted')
+    clients[0].stopAutocapture()
+    makeClient({ clicks: true, maskAllText: true })
+    click('#opted')
+    await flushTimers()
+
+    const data = clicks().map((event) => event.data)
+    expect(data.map((element) => element.elementId)).toEqual([ 'value', 'opted', 'opted' ])
+    expect(JSON.stringify(data)).not.toContain('Jane')
+  })
+
+  it('checks nodes adopted from an iframe, whose prototypes belong to that frame', async () => {
+    const frame = document.createElement('iframe')
+    document.body.appendChild(frame)
+    const frameWindow = frame.contentWindow as Window & typeof globalThis
+    shimContentEditable(frameWindow.HTMLElement.prototype)
+    const source = frame.contentDocument!.createElement('div')
+    source.innerHTML = `
+      <div contenteditable><button id="edited" aria-label="Jane Doe">Jane Doe</button></div>
+      <button id="opted" aria-label="Pay">Pay <span data-dx-no-capture>Jane Doe</span></button>
+      <button id="plain">Visit</button>
+    `
+    const container = document.createElement('section')
+    container.append(...Array.from(source.childNodes))
+    document.body.appendChild(container)
+    expect(container.querySelector('#edited') instanceof HTMLElement).toBe(false)
+    makeClient()
+    for (const id of [ 'edited', 'opted', 'plain' ]) click(`#${id}`)
+    await flushTimers()
+
+    const data = clicks().map((event) => event.data)
+    expect(data.map((element) => element.elementId)).toEqual([ 'edited', 'opted', 'plain' ])
+    expect(data[2]).toMatchObject({ text: 'Visit' })
+    expect(JSON.stringify(data)).not.toMatch(/Jane|Pay/)
   })
 
   it('sends no text from a clickable too large to check', async () => {

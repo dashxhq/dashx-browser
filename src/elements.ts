@@ -97,6 +97,8 @@ const ELEMENT_TYPES = new Set([
 
 const MAX_PROTECTED_SCAN = 2000
 
+const HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml'
+
 export type ElementMasking = {
   maskAllText?: boolean,
   maskAllElementAttributes?: boolean,
@@ -127,6 +129,33 @@ function isInteractive(element: Element): boolean {
   return (role !== null && INTERACTIVE_ROLES.has(role)) || element.hasAttribute(CAPTURE_ATTRIBUTE)
 }
 
+// Duck-typed rather than instanceof: a node adopted from an iframe keeps that frame's prototypes.
+function isElementNode(node: unknown): node is Element {
+  return typeof node === 'object' && node !== null && (node as Node).nodeType === Node.ELEMENT_NODE
+}
+
+function isHtmlElement(node: unknown): node is HTMLElement {
+  return isElementNode(node) && node.namespaceURI === HTML_NAMESPACE
+}
+
+function isShadowRoot(node: unknown): node is ShadowRoot {
+  return typeof node === 'object' && node !== null
+    && (node as Node).nodeType === Node.DOCUMENT_FRAGMENT_NODE && isElementNode((node as ShadowRoot).host)
+}
+
+function shadowRootOf(element: Element): ShadowRoot | null {
+  return (element as { shadowRoot?: ShadowRoot | null }).shadowRoot ?? null
+}
+
+function assignedSlotOf(element: Element): Element | null {
+  return (element as { assignedSlot?: Element | null }).assignedSlot ?? null
+}
+
+function assignedElementsOf(slot: Element): Element[] {
+  const { assignedElements } = slot as { assignedElements?: HTMLSlotElement['assignedElements'] }
+  return typeof assignedElements === 'function' ? assignedElements.call(slot, { flatten: true }) : []
+}
+
 function isOptedOut(element: Element): boolean {
   return element.classList.contains(NO_CAPTURE_CLASS) || element.hasAttribute(NO_CAPTURE_ATTRIBUTE)
 }
@@ -134,11 +163,11 @@ function isOptedOut(element: Element): boolean {
 // Walks the composed path so a click inside an open shadow root is credited to its own element.
 function elementPath(event: Event): Element[] {
   const path = typeof event.composedPath === 'function' ? event.composedPath() : []
-  const elements = path.filter((node): node is Element => node instanceof Element)
+  const elements = path.filter(isElementNode)
   if (elements.length) return elements
 
   const elementsFromTarget: Element[] = []
-  let node = event.target instanceof Element ? event.target : (event.target as Node | null)?.parentElement ?? null
+  let node = isElementNode(event.target) ? event.target : (event.target as Node | null)?.parentElement ?? null
   while (node) {
     elementsFromTarget.push(node)
     node = node.parentElement
@@ -184,44 +213,70 @@ function isSensitiveField(element: Element): boolean {
 
 function isEditable(element: Element): boolean {
   let node: Element | null = element
-  while (node && !(node instanceof HTMLElement)) node = node.parentElement
-  return node?.isContentEditable === true
+  while (node && !isHtmlElement(node)) node = node.parentElement
+  return (node as { isContentEditable?: boolean } | null)?.isContentEditable === true
 }
 
 function isProtected(element: Element): boolean {
   if (isOptedOut(element)) return true
   const tag = element.tagName.toLowerCase()
   if (tag === 'input') return !BUTTON_INPUT_TYPES.has((element as HTMLInputElement).type)
-  return tag === 'select' || tag === 'textarea' || (element instanceof HTMLElement && element.isContentEditable)
+  return tag === 'select' || tag === 'textarea' || (isHtmlElement(element) && isEditable(element))
 }
 
 // innerText cannot reliably leave such content out, so any of it suppresses the text. Fails closed
-// past MAX_PROTECTED_SCAN elements.
+// past MAX_PROTECTED_SCAN nodes.
 function containsProtectedContent(element: Element): boolean {
-  const roots: Node[] = element.shadowRoot ? [ element, element.shadowRoot ] : [ element ]
-  let visited = 0
-  const exceeded = () => {
-    visited += 1
-    return visited > MAX_PROTECTED_SCAN
-  }
+  const checked = new Set<Node>([ element ])
+  const slotAncestors = new Set<Element>()
+  const pending: Node[] = [ element ]
+  const overBudget = () => checked.size + slotAncestors.size > MAX_PROTECTED_SCAN
+
   const projectedIntoOptedOut = (node: Element): boolean => {
-    let ancestor: Element | null = node.assignedSlot
-    while (ancestor) {
-      if (exceeded() || isOptedOut(ancestor)) return true
-      ancestor = ancestor.assignedSlot ?? ancestor.parentElement
+    let ancestor = assignedSlotOf(node)
+    while (ancestor && !slotAncestors.has(ancestor)) {
+      slotAncestors.add(ancestor)
+      if (overBudget() || isOptedOut(ancestor)) return true
+      ancestor = assignedSlotOf(ancestor) ?? ancestor.parentElement
     }
     return false
   }
+  const enqueueRendered = (node: Element) => {
+    const root = shadowRootOf(node)
+    if (root && !checked.has(root)) {
+      checked.add(root)
+      pending.push(root)
+    }
+    if (node.localName === 'slot') pending.push(...assignedElementsOf(node).filter((assigned) => !checked.has(assigned)))
+  }
+  const check = (node: Element): boolean => {
+    checked.add(node)
+    if (overBudget() || isProtected(node) || projectedIntoOptedOut(node)) return true
+    enqueueRendered(node)
+    return false
+  }
+  // A checked element's subtree is always walked with it, so it is never walked again.
+  const filter = { acceptNode: (node: Node) => (checked.has(node) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT) }
 
-  while (roots.length) {
-    const walker = element.ownerDocument.createTreeWalker(roots.pop()!, NodeFilter.SHOW_ELEMENT)
+  enqueueRendered(element)
+  while (pending.length) {
+    const root = pending.pop()!
+    if (root !== element && isElementNode(root)) {
+      if (checked.has(root)) continue
+      if (check(root)) return true
+    }
+    const walker = element.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, filter)
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      const descendant = node as Element
-      if (exceeded() || isProtected(descendant) || projectedIntoOptedOut(descendant)) return true
-      if (descendant.shadowRoot) roots.push(descendant.shadowRoot)
+      if (check(node as Element)) return true
     }
   }
   return false
+}
+
+// Editable or holding protected content; read once per click since it walks the whole subtree.
+function isShielded(element: Element): boolean {
+  const tag = element.tagName.toLowerCase()
+  return isEditable(element) || tag === 'select' || tag === 'textarea' || containsProtectedContent(element)
 }
 
 // A field's value is what was typed, and a select's text is every option, so neither is recorded.
@@ -232,8 +287,6 @@ function visibleText(element: Element): string | undefined {
     const input = element as HTMLInputElement
     return BUTTON_INPUT_TYPES.has(input.type) ? clean(input.value) : undefined
   }
-  if (isEditable(element) || containsProtectedContent(element)) return undefined
-
   return clean((element as HTMLElement).innerText || element.textContent)
 }
 
@@ -276,7 +329,7 @@ function selectorFor(element: Element, structural: boolean): string {
     depth += 1
 
     const root: ParentNode | null = current.parentNode
-    if (root instanceof ShadowRoot) {
+    if (isShadowRoot(root)) {
       roots.unshift([])
       current = root.host
     } else {
@@ -313,10 +366,12 @@ function describe(
   masking: ElementMasking,
 ): ElementData {
   // The text opt-in counts on the clicked element only: on a container it would also expose text rendered into it later.
-  const textOptIn = eventType === 'click' && element.hasAttribute(CAPTURE_TEXT_ATTRIBUTE)
+  const isClick = eventType === 'click'
+  const textOptIn = isClick && element.hasAttribute(CAPTURE_TEXT_ATTRIBUTE)
   const keepLabel = !isSensitiveField(element)
-    && (!masking.maskAllText || (textOptIn && !containsProtectedContent(element)))
-  const keepText = keepLabel && eventType === 'click'
+    && (!masking.maskAllText || textOptIn)
+    && !(isClick && isShielded(element))
+  const keepText = keepLabel && isClick
   // Ids and classes are often built from record data, so masked elements are described by structure alone.
   const keepAttributes = !masking.maskAllElementAttributes
   const href = keepAttributes && element.tagName.toLowerCase() === 'a' ? (element as HTMLAnchorElement).href : ''
@@ -361,7 +416,8 @@ export function describeSubmit(
   masking: ElementMasking = {},
 ): ElementData | null {
   const path = elementPath(event)
-  if (!(path[0] instanceof HTMLFormElement) || path.some(isOptedOut)) return null
+  const form = path[0]
+  if (!isHtmlElement(form) || form.localName !== 'form' || path.some(isOptedOut)) return null
 
-  return describe(path[0], 'submit', maskUrl, masking)
+  return describe(form, 'submit', maskUrl, masking)
 }
