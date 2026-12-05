@@ -32,6 +32,8 @@ const MAX_SELECTOR_DEPTH = 5
 
 const MAX_CLASSES = 5
 
+const SHADOW_BOUNDARY = ' >>> '
+
 // Card numbers with or without separators, and dashed US social security numbers. Undashed
 // 9-digit numbers are left alone, since ordinary order and reference numbers look the same.
 const SENSITIVE_TEXT = /\b(?:\d[ -]?){13,19}\b|\b\d{3}-\d{2}-\d{4}\b/
@@ -55,6 +57,7 @@ const SENSITIVE_NAME_TOKENS = new Set([
   'cardnumber',
   'ccnumber',
   'ccnum',
+  'onetimecode',
 ])
 
 const CARD_DETAIL_TOKENS = new Set([ 'number', 'num', 'no', 'exp', 'expiry', 'csc', 'cvc', 'cvv', 'name', 'type' ])
@@ -155,6 +158,7 @@ function nameTokens(value: string): string[] {
     .replace(/([a-z\d])([A-Z])/g, '$1 $2')
     .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
     .replace(/([a-z])(\d)/gi, '$1 $2')
+    .replace(/(\d)([a-z])/gi, '$1 $2')
     .toLowerCase()
     .split(/[^a-z\d]+/)
     .filter(Boolean)
@@ -165,7 +169,8 @@ function hasSensitiveName(value: string | null): boolean {
   const words = nameTokens(value ?? '')
   return words.some((word, index) => SENSITIVE_NAME_TOKENS.has(word)
     || (word === 'cc' && CARD_DETAIL_TOKENS.has(words[index + 1] ?? ''))
-    || (word === 'social' && words[index + 1] === 'security'))
+    || (word === 'social' && words[index + 1] === 'security')
+    || (word === 'one' && words[index + 1] === 'time' && words[index + 2] === 'code'))
 }
 
 function isSensitiveField(element: Element): boolean {
@@ -212,21 +217,39 @@ function nthOfType(element: Element): number {
   return siblings.filter((sibling) => sibling.tagName === element.tagName).indexOf(element) + 1
 }
 
+function escapeTag(tag: string): string {
+  return tag.replace(/[^a-zA-Z0-9_\-\u0080-\uFFFF]/g, (character) => `\\${character}`)
+}
+
 function selectorPart(element: Element, structural: boolean): string {
-  const tag = element.tagName.toLowerCase()
+  const tag = escapeTag(element.tagName.toLowerCase())
   if (structural) return `${tag}:nth-of-type(${nthOfType(element)})`
   const id = element.id ? `#${element.id}` : ''
   const classes = classesOf(element).slice(0, MAX_CLASSES).map((name) => `.${name}`).join('')
   return `${tag}${id}${classes}`
 }
 
-function selectorFor(path: Element[], start: number, structural: boolean): string {
-  return path
-    .slice(start, start + MAX_SELECTOR_DEPTH)
-    .filter((element) => element.tagName.toLowerCase() !== 'html' && element.tagName.toLowerCase() !== 'body')
-    .map((element) => selectorPart(element, structural))
-    .reverse()
-    .join(' > ')
+// DOM ancestry, so a slotted element sits under its light-DOM parent, not the slot. SHADOW_BOUNDARY
+// is not CSS: each side of it is queried in its own root.
+function selectorFor(element: Element, structural: boolean): string {
+  const roots: string[][] = [ [] ]
+  let depth = 0
+  let current: Element | null = element
+  while (current && depth < MAX_SELECTOR_DEPTH) {
+    const tag = current.tagName.toLowerCase()
+    if (tag === 'html' || tag === 'body') break
+    roots[0].unshift(selectorPart(current, structural))
+    depth += 1
+
+    const root: ParentNode | null = current.parentNode
+    if (root instanceof ShadowRoot) {
+      roots.unshift([])
+      current = root.host
+    } else {
+      current = current.parentElement
+    }
+  }
+  return roots.filter((parts) => parts.length).map((parts) => parts.join(' > ')).join(SHADOW_BOUNDARY)
 }
 
 function knownRole(element: Element): string | undefined {
@@ -251,16 +274,15 @@ function dataAttributesOf(element: Element): Record<string, string> | undefined 
 
 function describe(
   element: Element,
-  path: Element[],
-  index: number,
   eventType: ElementData['eventType'],
   maskUrl: (_url: string) => string,
   masking: ElementMasking,
 ): ElementData {
   // The text opt-in counts on the clicked element only: on a container it would also expose text rendered into it later.
   const textOptIn = eventType === 'click' && element.hasAttribute(CAPTURE_TEXT_ATTRIBUTE)
-  const keepLabel = !isSensitiveField(element) && (!masking.maskAllText || textOptIn)
-  const keepText = keepLabel && eventType === 'click' && !(masking.maskAllText && containsHiddenContent(element))
+  const keepLabel = !isSensitiveField(element)
+    && (!masking.maskAllText || (textOptIn && !containsHiddenContent(element)))
+  const keepText = keepLabel && eventType === 'click'
   // Ids and classes are often built from record data, so masked elements are described by structure alone.
   const keepAttributes = !masking.maskAllElementAttributes
   const href = keepAttributes && element.tagName.toLowerCase() === 'a' ? (element as HTMLAnchorElement).href : ''
@@ -277,7 +299,7 @@ function describe(
     ariaLabel: keepLabel ? clean(element.getAttribute('aria-label') ?? element.getAttribute('title')) : undefined,
     classes: classes.length ? classes.slice(0, MAX_CLASSES) : undefined,
     dataAttributes: keepAttributes ? dataAttributesOf(element) : undefined,
-    selector: selectorFor(path, index, !keepAttributes),
+    selector: selectorFor(element, !keepAttributes),
   }
 
   return Object.fromEntries(Object.entries(data).filter(([ , value ]) => value !== undefined)) as ElementData
@@ -296,8 +318,7 @@ export function describeClick(
   const index = path.findIndex(isInteractive)
   if (index === -1) return null
 
-  const element = path[index]
-  return describe(element, path, index, 'click', maskUrl, masking)
+  return describe(path[index], 'click', maskUrl, masking)
 }
 
 export function describeSubmit(
@@ -308,5 +329,5 @@ export function describeSubmit(
   const path = elementPath(event)
   if (!(path[0] instanceof HTMLFormElement) || path.some(isOptedOut)) return null
 
-  return describe(path[0], path, 0, 'submit', maskUrl, masking)
+  return describe(path[0], 'submit', maskUrl, masking)
 }

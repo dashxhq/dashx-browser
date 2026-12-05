@@ -184,9 +184,9 @@ describe('click autocapture', () => {
   it('never records the label of a field named like a card, password or one-time code field', async () => {
     const sensitive = [
       'cc_number', 'ccNumber', 'CCNumber', 'otp_code', 'otp', 'pin', 'cvv', 'ssn', 'password', 'newPassword2',
-      'passcode', 'card_number', 'social_security_number',
+      'passcode', 'card_number', 'social_security_number', 'step2otpCode', 'oneTimeCode', 'one_time_code',
     ]
-    const ordinary = [ 'discard-changes', 'spinner', 'cc-recipients', 'shipping' ]
+    const ordinary = [ 'discard-changes', 'spinner', 'cc-recipients', 'shipping', 'one-time-offer', 'step2' ]
     render([ ...sensitive, ...ordinary ]
       .map((name) => `<input id="f-${name}" type="submit" name="${name}" value="Label ${name}" aria-label="Aria ${name}">`)
       .join(''))
@@ -283,12 +283,12 @@ describe('click autocapture', () => {
     expect(JSON.stringify(data)).not.toMatch(/Jane|4242/)
   })
 
-  it('drops the text of an opted-in element holding a field or opted-out content, and never restores a form label', async () => {
+  it('drops the text and label of an opted-in element holding a field or opted-out content, and never restores a form label', async () => {
     render(`
-      <div id="note" data-dx-capture data-dx-capture-text><span>Add note</span><textarea>Jane Doe</textarea></div>
-      <div id="masked" data-dx-capture data-dx-capture-text><span>Patient</span><span data-dx-no-capture>Jane Doe</span></div>
-      <div id="editor" data-dx-capture data-dx-capture-text><span>Edit</span><div contenteditable>Jane Doe</div></div>
-      <button id="ok" data-dx-capture-text><input type="button" value="Inner">OK</button>
+      <div id="note" data-dx-capture data-dx-capture-text aria-label="Note for Jane Doe"><span>Add note</span><textarea>Jane Doe</textarea></div>
+      <div id="masked" data-dx-capture data-dx-capture-text title="Jane Doe"><span>Patient</span><span data-dx-no-capture>Jane Doe</span></div>
+      <div id="editor" data-dx-capture data-dx-capture-text aria-label="Edit Jane Doe"><span>Edit</span><div contenteditable>Jane Doe</div></div>
+      <button id="ok" data-dx-capture-text title="Confirm"><input type="button" value="Inner">OK</button>
       <form id="intake" data-dx-capture-text title="Intake for Jane Doe"></form>
     `)
     makeClient({ clicks: true, maskAllText: true })
@@ -301,8 +301,11 @@ describe('click autocapture', () => {
 
     const data = clicks().map((event) => event.data)
     expect(data.map((element) => element.elementId)).toEqual([ 'note', 'masked', 'editor', 'ok', 'intake' ])
-    for (const element of data.slice(0, 3)) expect(element).not.toHaveProperty('text')
-    expect(data[3]).toMatchObject({ text: 'OK' })
+    for (const element of data.slice(0, 3)) {
+      expect(element).not.toHaveProperty('text')
+      expect(element).not.toHaveProperty('ariaLabel')
+    }
+    expect(data[3]).toMatchObject({ text: 'OK', ariaLabel: 'Confirm' })
     expect(data[4]).not.toHaveProperty('ariaLabel')
     expect(JSON.stringify(data)).not.toContain('Jane')
   })
@@ -430,7 +433,50 @@ describe('click autocapture', () => {
     shadow.querySelector('#inner')!.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }))
     await flushTimers()
 
-    expect(clicks()[0].data).toMatchObject({ tagName: 'button', elementId: 'inner', text: 'Inside' })
+    expect(clicks()[0].data).toMatchObject({
+      tagName: 'button',
+      elementId: 'inner',
+      text: 'Inside',
+      selector: 'div#host >>> button#inner',
+    })
+  })
+
+  it('builds selectors from DOM ancestry within each root, marking shadow boundaries and escaping tag names', async () => {
+    render(`
+      <main>
+        <section id="host"></section>
+        <x-card id="card"><button id="slotted">Slotted</button></x-card>
+        <x-private.example data-dx-capture id="custom">Custom</x-private.example>
+      </main>
+    `)
+    const shadow = document.querySelector('#host')!.attachShadow({ mode: 'open' })
+    shadow.innerHTML = '<p>Intro</p><div class="panel"><button id="inner">Inside</button></div>'
+    document.querySelector('x-card')!.attachShadow({ mode: 'open' }).innerHTML = '<div class="frame"><slot></slot></div>'
+    const clickInShadow = () => shadow.querySelector('#inner')!.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }))
+    makeClient()
+    clickInShadow()
+    click('#slotted')
+    click('#custom')
+    clients[0].stopAutocapture()
+    makeClient({ clicks: true, maskAllElementAttributes: true })
+    clickInShadow()
+    click('#slotted')
+    click('#custom')
+    await flushTimers()
+
+    const selectors = clicks().map((event) => event.data.selector as string)
+    expect(selectors).toEqual([
+      'main > section#host >>> div.panel > button#inner',
+      'main > x-card#card > button#slotted',
+      'main > x-private\\.example#custom',
+      'main:nth-of-type(1) > section:nth-of-type(1) >>> div:nth-of-type(1) > button:nth-of-type(1)',
+      'main:nth-of-type(1) > x-card:nth-of-type(1) > button:nth-of-type(1)',
+      'main:nth-of-type(1) > x-private\\.example:nth-of-type(1)',
+    ])
+    expect(document.querySelector(selectors[2])).toBe(document.querySelector('#custom'))
+    expect(document.querySelector(selectors[5])).toBe(document.querySelector('#custom'))
+    const [ outer, inner ] = selectors[3].split(' >>> ')
+    expect(document.querySelector(outer)!.shadowRoot!.querySelector(inner)).toBe(shadow.querySelector('#inner'))
   })
 
   it('is off with autocapture: true, clicks: false and after stopAutocapture', async () => {

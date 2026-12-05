@@ -73,9 +73,9 @@ DashX.configure({ ..., autocapture: { clicks: true } })
 
 #### Clicks
 
-Click capture is off unless `clicks: true` is passed. A click is credited to the nearest link, button, `summary`, button-like input, checkbox, radio, or element with an interactive `role` (`button`, `link`, `tab`, `menuitem` and similar) around what was clicked. Clicks on anything else are ignored; add `data-dx-capture` to an element to record clicks on it anyway. `text` is the element's visible text, up to 255 characters; icon-only elements have none and are named by `aria-label` (or `title`). `selector` is the element and up to four of its ancestors, for telling apart elements with the same text.
+Click capture is off unless `clicks: true` is passed. A click is credited to the nearest link, button, `summary`, button-like input, checkbox, radio, or element with an interactive `role` (`button`, `link`, `tab`, `menuitem` and similar) around what was clicked. Clicks on anything else are ignored; add `data-dx-capture` to an element to record clicks on it anyway. `text` is the element's visible text, up to 255 characters; icon-only elements have none and are named by `aria-label` (or `title`). `selector` is the element and up to four of its ancestors, for telling apart elements with the same text. A slotted element is placed under its parent in the page, not under the slot. For an element inside an open shadow root, ` >>> ` separates the part inside the shadow root (on its right) from its host's part (on its left); it is not CSS, so query each part in its own root.
 
-What was typed is never recorded: an input contributes its value only when it is a button's label, and form submits carry the form's `id`, `name` and `selector`, not its fields. Any recorded value that contains a card number (13 to 19 digits, optionally separated by spaces or hyphens) or a dashed social security number (`123-45-6789`) is dropped, whether it is visible text, a button's value, `aria-label`, `title`, `name` or a `data-*` value. Other identifiers, including social security numbers written without dashes, are not detected: skip the element with `data-dx-no-capture` or use `maskAllText`. Add the `dx-no-capture` class or a `data-dx-no-capture` attribute to an element to skip it and everything inside it:
+What was typed is never recorded: an input contributes its value only when it is a button's label, and form submits carry the form's `id`, `name` and `selector`, not its fields. Any recorded value that contains a card number (13 to 19 digits, optionally separated by spaces or hyphens) or a dashed social security number (`123-45-6789`) is dropped, whether it is visible text, a button's value, `aria-label`, `title`, `name` or a `data-*` value. A number must stand apart from letters and underscores to be caught, so one written directly against them, such as `SSN123-45-6789` or `card_4242424242424242`, is not. Other identifiers, including social security numbers written without dashes, are not detected either: skip the element with `data-dx-no-capture` or use `maskAllText`. Add the `dx-no-capture` class or a `data-dx-no-capture` attribute to an element to skip it and everything inside it:
 
 ```html
 <div class="dx-no-capture">
@@ -83,7 +83,7 @@ What was typed is never recorded: an input contributes its value only when it is
 </div>
 ```
 
-A field whose `name` or `id` contains a card, password, PIN, one-time-code, CVV or social security number word (`card_number`, `ccNumber`, `otp`, `pin`, `newPassword` and similar), or whose `autocomplete` is a card, one-time-code or password value (`cc-number`, `cc-csc`, `one-time-code`, `current-password` and similar), contributes neither its label nor its `aria-label` or `title`. A `select` or `textarea` never contributes text.
+A field whose `name` or `id` contains a card, password, PIN, one-time-code, CVV or social security number word (`card_number`, `ccNumber`, `otp`, `step2otpCode`, `oneTimeCode`, `pin`, `newPassword` and similar), or whose `autocomplete` is a card, one-time-code or password value (`cc-number`, `cc-csc`, `one-time-code`, `current-password` and similar), contributes neither its label nor its `aria-label` or `title`. A `select` or `textarea` never contributes text.
 
 Two options leave element details out of click events, for pages where clicked elements show personal details such as names, addresses or health information:
 
@@ -91,26 +91,31 @@ Two options leave element details out of click events, for pages where clicked e
 DashX.configure({ ..., autocapture: { clicks: true, maskAllText: true, maskAllElementAttributes: true } })
 ```
 
-- `maskAllText` leaves out `text` and `ariaLabel` (`aria-label` or `title`). Add `data-dx-capture-text` to a clicked element to keep its text, such as `<button data-dx-capture-text>Book now</button>`. Only the clicked element's own attribute counts, not an ancestor's, and it never applies to form submits. Its text is still checked for card and social security numbers, and is dropped entirely when the element contains a field, an editable region or opted-out content.
+- `maskAllText` leaves out `text` and `ariaLabel` (`aria-label` or `title`). Add `data-dx-capture-text` to a clicked element to keep its text, such as `<button data-dx-capture-text>Book now</button>`. Only the clicked element's own attribute counts, not an ancestor's, and it never applies to form submits. Its text is still checked for card and social security numbers, and both its text and `ariaLabel` are dropped when the element contains a field, an editable region or opted-out content.
 - `maskAllElementAttributes` leaves out `elementId`, `classes`, `href`, `name` and `dataAttributes`, since ids and classes are often built from record data and `href` can carry signed URLs. `selector` becomes structural, each element's tag and position (`main:nth-of-type(1) > button:nth-of-type(2)`), with no ids or classes from any ancestor. `role` is kept only when it is a WAI-ARIA role and `type` only when it is a standard input or button type.
 
-These options cover element fields only. The page context sent with every event (`url`, `path`, `title`, `referrer` and `campaign`, in `systemContext` and as the event's `path`) is controlled by `maskPersonalDataProperties` for query strings and by `beforeSend` (see [Privacy](#privacy)), for example to template record ids out of paths and drop the title:
+These options cover element fields only. Page context (`url`, `path`, `title`, `referrer` and `campaign`) is sent in `systemContext.page` with every event and in the data of `$pageview`, `$pageleave` and `$autocapture`. It is controlled by `maskPersonalDataProperties` for query strings and by `beforeSend` (see [Privacy](#privacy)), for example to template record ids out of URLs and drop titles:
 
 ```js
-const template = (path) => path.replace(/\/patients\/[^/?#]+/, '/patients/:id')
+const template = (url) => url.replace(/\/patients\/[^/?#]+/g, '/patients/:id')
+
+const scrub = (fields) => {
+  const result = { ...fields }
+  for (const key of ['url', 'path', 'referrer', 'href']) {
+    if (typeof result[key] === 'string') result[key] = template(result[key])
+  }
+  if ('title' in result) result.title = null
+  return result
+}
 
 DashX.configure({
   ...,
   beforeSend: (event) => {
-    if (event.event !== '$autocapture') return event
-    const { page } = event.systemContext
+    if (!['$pageview', '$pageleave', '$autocapture'].includes(event.event)) return event
     return {
       ...event,
-      data: { ...event.data, path: template(event.data.path) },
-      systemContext: {
-        ...event.systemContext,
-        page: { ...page, url: template(page.url), path: template(page.path), referrer: null, title: null },
-      },
+      data: scrub(event.data),
+      systemContext: { ...event.systemContext, page: scrub(event.systemContext.page) },
     }
   },
 })
