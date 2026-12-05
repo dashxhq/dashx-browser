@@ -34,9 +34,10 @@ const MAX_CLASSES = 5
 
 const SHADOW_BOUNDARY = ' >>> '
 
-// Card numbers with or without separators, and dashed US social security numbers. Undashed
-// 9-digit numbers are left alone, since ordinary order and reference numbers look the same.
-const SENSITIVE_TEXT = /\b(?:\d[ -]?){13,19}\b|\b\d{3}-\d{2}-\d{4}\b/
+// Card numbers with or without separators, and dashed US social security numbers, bounded by
+// non-digits so a letter next to the number does not hide it. Undashed 9-digit numbers are left
+// alone, since ordinary order and reference numbers look the same.
+const SENSITIVE_TEXT = /(?:^|\D)\d(?:[ -]?\d){12,18}(?!\d)|(?:^|\D)\d{3}-\d{2}-\d{4}(?!\d)/
 
 const FIELD_TAGS = new Set([ 'input', 'select', 'textarea' ])
 

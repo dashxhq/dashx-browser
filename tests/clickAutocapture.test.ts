@@ -659,6 +659,29 @@ describe('click autocapture', () => {
     expect(clicks()[0].data).toMatchObject({ text: 'Order 123456789' })
   })
 
+  it('drops numbers written against letters, but not parts of longer digit runs', async () => {
+    render(`
+      <button id="ssn">SSN123-45-6789</button>
+      <button id="card">card_4242424242424242</button>
+      <button id="spaced" aria-label="Card4242 4242 4242 4242">Pay</button>
+      <button id="ref-1234-1234-1234-1234">Ref</button>
+      <button id="long">Ref 12345678901234567890</button>
+      <button id="ticket">Ticket 123-45-67890</button>
+    `)
+    makeClient()
+    for (const id of [ 'ssn', 'card', 'spaced', 'ref-1234-1234-1234-1234', 'long', 'ticket' ]) click(`[id="${id}"]`)
+    await flushTimers()
+
+    const data = clicks().map((event) => event.data)
+    expect(data[0]).not.toHaveProperty('text')
+    expect(data[1]).not.toHaveProperty('text')
+    expect(data[2]).not.toHaveProperty('ariaLabel')
+    expect(data[3]).not.toHaveProperty('elementId')
+    expect(data[4]).toMatchObject({ text: 'Ref 12345678901234567890' })
+    expect(data[5]).toMatchObject({ text: 'Ticket 123-45-67890' })
+    expect(JSON.stringify(data)).not.toMatch(/6789"|4242"|4242 4242/)
+  })
+
   it('leaves out text, aria-label and title with maskAllText', async () => {
     render(`
       <ul class="patients">
