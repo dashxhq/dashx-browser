@@ -95,15 +95,7 @@ const ELEMENT_TYPES = new Set([
   'number', 'password', 'radio', 'range', 'reset', 'search', 'submit', 'tel', 'text', 'time', 'url', 'week',
 ])
 
-const UNCAPTURED_CONTENT = `input, select, textarea, [contenteditable], [${NO_CAPTURE_ATTRIBUTE}], .${NO_CAPTURE_CLASS}`
-
-const UNRENDERED_TAGS = new Set([ 'script', 'style', 'template', 'noscript' ])
-
-const BLOCK_TAGS = new Set([
-  'address', 'article', 'aside', 'blockquote', 'br', 'dd', 'div', 'dl', 'dt', 'figcaption', 'figure', 'footer',
-  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'li', 'main', 'nav', 'ol', 'p', 'pre', 'section', 'table',
-  'td', 'th', 'tr', 'ul',
-])
+const MAX_PROTECTED_SCAN = 2000
 
 export type ElementMasking = {
   maskAllText?: boolean,
@@ -190,43 +182,46 @@ function isSensitiveField(element: Element): boolean {
     || hasSensitiveName(element.id)
 }
 
-function hidesContent(element: Element): boolean {
+function isEditable(element: Element): boolean {
+  let node: Element | null = element
+  while (node && !(node instanceof HTMLElement)) node = node.parentElement
+  return node?.isContentEditable === true
+}
+
+function isProtected(element: Element): boolean {
   if (isOptedOut(element)) return true
   const tag = element.tagName.toLowerCase()
   if (tag === 'input') return !BUTTON_INPUT_TYPES.has((element as HTMLInputElement).type)
-  if (tag === 'select' || tag === 'textarea') return true
-  const editable = element.getAttribute('contenteditable')
-  return editable !== null && editable !== 'false'
+  return tag === 'select' || tag === 'textarea' || (element instanceof HTMLElement && element.isContentEditable)
 }
 
-function containsHiddenContent(element: Element): boolean {
-  return Array.from(element.querySelectorAll(UNCAPTURED_CONTENT)).some(hidesContent)
-}
+// innerText cannot reliably leave such content out, so any of it suppresses the text. Fails closed
+// past MAX_PROTECTED_SCAN elements.
+function containsProtectedContent(element: Element): boolean {
+  const roots: Node[] = element.shadowRoot ? [ element, element.shadowRoot ] : [ element ]
+  let visited = 0
+  const exceeded = () => {
+    visited += 1
+    return visited > MAX_PROTECTED_SCAN
+  }
+  const projectedIntoOptedOut = (node: Element): boolean => {
+    let ancestor: Element | null = node.assignedSlot
+    while (ancestor) {
+      if (exceeded() || isOptedOut(ancestor)) return true
+      ancestor = ancestor.assignedSlot ?? ancestor.parentElement
+    }
+    return false
+  }
 
-function isRendered(element: Element): boolean {
-  if (UNRENDERED_TAGS.has(element.tagName.toLowerCase()) || (element as HTMLElement).hidden) return false
-  return typeof element.checkVisibility !== 'function' || element.checkVisibility()
-}
-
-// innerText without the subtrees that hide content. Twice the kept length is collected so a
-// sensitive number starting inside the kept text is still seen whole by `clean`.
-function textOutsideHiddenContent(element: Element): string {
-  const limit = MAX_TEXT_LENGTH * 2
-  let text = ''
-  const visit = (node: Node) => {
-    for (let child = node.firstChild; child && text.length < limit; child = child.nextSibling) {
-      if (child.nodeType === Node.TEXT_NODE) {
-        text += (child.textContent ?? '').replace(/\s+/g, ' ')
-      } else if (child instanceof Element && isRendered(child) && !hidesContent(child)) {
-        const block = BLOCK_TAGS.has(child.tagName.toLowerCase())
-        if (block) text += ' '
-        visit(child)
-        if (block) text += ' '
-      }
+  while (roots.length) {
+    const walker = element.ownerDocument.createTreeWalker(roots.pop()!, NodeFilter.SHOW_ELEMENT)
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const descendant = node as Element
+      if (exceeded() || isProtected(descendant) || projectedIntoOptedOut(descendant)) return true
+      if (descendant.shadowRoot) roots.push(descendant.shadowRoot)
     }
   }
-  visit(element)
-  return text
+  return false
 }
 
 // A field's value is what was typed, and a select's text is every option, so neither is recorded.
@@ -237,9 +232,8 @@ function visibleText(element: Element): string | undefined {
     const input = element as HTMLInputElement
     return BUTTON_INPUT_TYPES.has(input.type) ? clean(input.value) : undefined
   }
-  if ((element as HTMLElement).isContentEditable) return undefined
+  if (isEditable(element) || containsProtectedContent(element)) return undefined
 
-  if (containsHiddenContent(element)) return clean(textOutsideHiddenContent(element))
   return clean((element as HTMLElement).innerText || element.textContent)
 }
 
@@ -321,7 +315,7 @@ function describe(
   // The text opt-in counts on the clicked element only: on a container it would also expose text rendered into it later.
   const textOptIn = eventType === 'click' && element.hasAttribute(CAPTURE_TEXT_ATTRIBUTE)
   const keepLabel = !isSensitiveField(element)
-    && (!masking.maskAllText || (textOptIn && !containsHiddenContent(element)))
+    && (!masking.maskAllText || (textOptIn && !containsProtectedContent(element)))
   const keepText = keepLabel && eventType === 'click'
   // Ids and classes are often built from record data, so masked elements are described by structure alone.
   const keepAttributes = !masking.maskAllElementAttributes

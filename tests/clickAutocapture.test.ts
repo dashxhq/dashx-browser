@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { TITLE_SETTLE_MS } from '../src/autocapture'
 import Client from '../src/Client'
@@ -37,6 +37,28 @@ function click(selector: string): void {
 async function flushTimers(): Promise<void> {
   await vi.advanceTimersByTimeAsync(TITLE_SETTLE_MS + FLUSH_INTERVAL_MS)
 }
+
+// jsdom has no isContentEditable; browsers resolve it from the nearest contenteditable value.
+const nativeContentEditable = 'isContentEditable' in HTMLElement.prototype
+
+beforeAll(() => {
+  if (nativeContentEditable) return
+  Object.defineProperty(HTMLElement.prototype, 'isContentEditable', {
+    configurable: true,
+    get() {
+      for (let node: Element | null = this; node; node = node.parentElement) {
+        const value = node.getAttribute('contenteditable')?.toLowerCase()
+        if (value === '' || value === 'true' || value === 'plaintext-only') return true
+        if (value === 'false') return false
+      }
+      return false
+    },
+  })
+})
+
+afterAll(() => {
+  if (!nativeContentEditable) delete (HTMLElement.prototype as { isContentEditable?: boolean }).isContentEditable
+})
 
 beforeEach(() => {
   vi.useFakeTimers()
@@ -181,22 +203,68 @@ describe('click autocapture', () => {
     expect(data[4]).toMatchObject({ text: 'Go' })
   })
 
-  it('leaves the text of opted-out, editable and field descendants out of a clickable', async () => {
+  it('sends no text from a clickable holding opted-out content, a field or an editable region', async () => {
     render(`
       <button id="pay">Pay <span class="dx-no-capture">Jane Doe</span></button>
-      <button id="save"><b>Sa</b>ve <span data-dx-no-capture>Jane Doe</span><div>now</div><script>void 0</script></button>
+      <button id="save"><b>Sa</b>ve <span data-dx-no-capture>Jane Doe</span><div>now</div></button>
       <div role="button" id="edit">Edit <span contenteditable>Jane Doe</span></div>
-      <div role="button" id="pick">Pick <select><option>Jane Doe</option></select><textarea>Jane Doe</textarea></div>
-      <button id="long">${'Lorem ipsum '.repeat(21)}4242 4242 4242 4242<span class="dx-no-capture">Jane Doe</span></button>
+      <div role="button" id="pick">Pick <select><option>Jane Doe</option></select></div>
+      <div role="button" id="note">Note <textarea>Jane Doe</textarea></div>
+      <button id="split">4242 4242 <div class="dx-no-capture">x</div>4242 4242</button>
+      <button id="plain">Save <span contenteditable="FALSE">draft</span></button>
     `)
     makeClient()
-    for (const id of [ 'pay', 'save', 'edit', 'pick', 'long' ]) click(`#${id}`)
+    for (const id of [ 'pay', 'save', 'edit', 'pick', 'note', 'split', 'plain' ]) click(`#${id}`)
     await flushTimers()
 
     const data = clicks().map((event) => event.data)
-    expect(data.map((element) => element.elementId)).toEqual([ 'pay', 'save', 'edit', 'pick', 'long' ])
-    expect(data.map((element) => element.text)).toEqual([ 'Pay', 'Save now', 'Edit', 'Pick', undefined ])
+    expect(data.map((element) => element.elementId)).toEqual([ 'pay', 'save', 'edit', 'pick', 'note', 'split', 'plain' ])
+    expect(data.map((element) => element.text)).toEqual([ ...Array(6).fill(undefined), 'Save draft' ])
     expect(JSON.stringify(data)).not.toMatch(/Jane|4242/)
+  })
+
+  it('sends no text when a descendant is slotted into an opted-out wrapper inside a shadow root', async () => {
+    const renderSlotted = () => {
+      render('<button id="slotted" data-dx-capture-text aria-label="Open Jane Doe"><x-wrap><span>Jane Doe</span></x-wrap></button>')
+      document.querySelector('x-wrap')!.attachShadow({ mode: 'open' }).innerHTML = '<div data-dx-no-capture><slot></slot></div>'
+    }
+    renderSlotted()
+    makeClient()
+    click('#slotted')
+    await flushTimers()
+    clients[0].stopAutocapture()
+    renderSlotted()
+    makeClient({ clicks: true, maskAllText: true })
+    click('#slotted')
+    await flushTimers()
+
+    const data = clicks().map((event) => event.data)
+    expect(data.map((element) => element.elementId)).toEqual([ 'slotted', 'slotted' ])
+    expect(data[0]).not.toHaveProperty('text')
+    expect(data[0]).toMatchObject({ ariaLabel: 'Open Jane Doe' })
+    expect(data[1]).not.toHaveProperty('text')
+    expect(data[1]).not.toHaveProperty('ariaLabel')
+  })
+
+  it('sends no text from a clickable too large to check', async () => {
+    render(`<button id="big">Open ${'<span></span>'.repeat(2001)}</button><button id="fits">Open ${'<span></span>'.repeat(1999)}</button>`)
+    makeClient()
+    click('#big')
+    click('#fits')
+    await flushTimers()
+
+    expect(clicks().map((event) => event.data.text)).toEqual([ undefined, 'Open' ])
+  })
+
+  it('sends no text for an svg button inside an editable region', async () => {
+    render('<div contenteditable><svg id="icon" role="button"><text>Jane Doe</text></svg></div>')
+    makeClient()
+    click('#icon')
+    await flushTimers()
+
+    const [ event ] = clicks()
+    expect(event.data).toMatchObject({ tagName: 'svg', elementId: 'icon', role: 'button' })
+    expect(event.data).not.toHaveProperty('text')
   })
 
   it('drops ids and class names that look like card or social security numbers', async () => {
