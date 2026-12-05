@@ -12,6 +12,8 @@
 
 ### Fixed
 
+- **Opted-out content inside a clickable element no longer leaks into its `text`.** A click that landed on the element itself rather than on the opted-out part recorded all of the element's visible text, so `<button>Pay <span class="dx-no-capture">Jane Doe</span></button>` sent `Pay Jane Doe`. Text inside a `dx-no-capture` or `data-dx-no-capture` element, a field (`input` other than a button, `select`, `textarea`) or an editable region is now left out, and the rest is kept (`Pay`). Elements without such content record the same text as before.
+- **An id or class name that looks like a card or social security number is no longer sent.** It is left out of `elementId`, `classes` and `selector`, with the same check that already applied to text, `name` and `data-*` values.
 - **A click's `selector` follows the page's own structure across shadow DOM.** A click inside an open shadow root joined the shadow root's elements to the host's with `>`, as if they were one selector, and a slotted element was placed under the slot. The selector now follows each element's real parents, puts a slotted element under its parent in the page, and separates a shadow root's part from its host's with ` >>> `, which is not CSS, so each part is queried in its own root. Tag names that need it are escaped (`x-private\.example`). Other selectors outside shadow DOM are unchanged.
 
 ## 0.15.2

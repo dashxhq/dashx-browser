@@ -97,6 +97,14 @@ const ELEMENT_TYPES = new Set([
 
 const UNCAPTURED_CONTENT = `input, select, textarea, [contenteditable], [${NO_CAPTURE_ATTRIBUTE}], .${NO_CAPTURE_CLASS}`
 
+const UNRENDERED_TAGS = new Set([ 'script', 'style', 'template', 'noscript' ])
+
+const BLOCK_TAGS = new Set([
+  'address', 'article', 'aside', 'blockquote', 'br', 'dd', 'div', 'dl', 'dt', 'figcaption', 'figure', 'footer',
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'li', 'main', 'nav', 'ol', 'p', 'pre', 'section', 'table',
+  'td', 'th', 'tr', 'ul',
+])
+
 export type ElementMasking = {
   maskAllText?: boolean,
   maskAllElementAttributes?: boolean,
@@ -187,12 +195,38 @@ function hidesContent(element: Element): boolean {
   const tag = element.tagName.toLowerCase()
   if (tag === 'input') return !BUTTON_INPUT_TYPES.has((element as HTMLInputElement).type)
   if (tag === 'select' || tag === 'textarea') return true
-  return element.getAttribute('contenteditable') !== 'false'
+  const editable = element.getAttribute('contenteditable')
+  return editable !== null && editable !== 'false'
 }
 
-// innerText would serialize an opted-out or typed-into descendant along with the label.
 function containsHiddenContent(element: Element): boolean {
   return Array.from(element.querySelectorAll(UNCAPTURED_CONTENT)).some(hidesContent)
+}
+
+function isRendered(element: Element): boolean {
+  if (UNRENDERED_TAGS.has(element.tagName.toLowerCase()) || (element as HTMLElement).hidden) return false
+  return typeof element.checkVisibility !== 'function' || element.checkVisibility()
+}
+
+// innerText without the subtrees that hide content. Twice the kept length is collected so a
+// sensitive number starting inside the kept text is still seen whole by `clean`.
+function textOutsideHiddenContent(element: Element): string {
+  const limit = MAX_TEXT_LENGTH * 2
+  let text = ''
+  const visit = (node: Node) => {
+    for (let child = node.firstChild; child && text.length < limit; child = child.nextSibling) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        text += (child.textContent ?? '').replace(/\s+/g, ' ')
+      } else if (child instanceof Element && isRendered(child) && !hidesContent(child)) {
+        const block = BLOCK_TAGS.has(child.tagName.toLowerCase())
+        if (block) text += ' '
+        visit(child)
+        if (block) text += ' '
+      }
+    }
+  }
+  visit(element)
+  return text
 }
 
 // A field's value is what was typed, and a select's text is every option, so neither is recorded.
@@ -205,11 +239,16 @@ function visibleText(element: Element): string | undefined {
   }
   if ((element as HTMLElement).isContentEditable) return undefined
 
+  if (containsHiddenContent(element)) return clean(textOutsideHiddenContent(element))
   return clean((element as HTMLElement).innerText || element.textContent)
 }
 
+function idOf(element: Element): string | undefined {
+  return element.id && !SENSITIVE_TEXT.test(element.id) ? element.id : undefined
+}
+
 function classesOf(element: Element): string[] {
-  return Array.from(element.classList).filter((name) => name !== NO_CAPTURE_CLASS)
+  return Array.from(element.classList).filter((name) => name !== NO_CAPTURE_CLASS && !SENSITIVE_TEXT.test(name))
 }
 
 function nthOfType(element: Element): number {
@@ -224,7 +263,8 @@ function escapeTag(tag: string): string {
 function selectorPart(element: Element, structural: boolean): string {
   const tag = escapeTag(element.tagName.toLowerCase())
   if (structural) return `${tag}:nth-of-type(${nthOfType(element)})`
-  const id = element.id ? `#${element.id}` : ''
+  const elementId = idOf(element)
+  const id = elementId ? `#${elementId}` : ''
   const classes = classesOf(element).slice(0, MAX_CLASSES).map((name) => `.${name}`).join('')
   return `${tag}${id}${classes}`
 }
@@ -292,7 +332,7 @@ function describe(
     tagName: element.tagName.toLowerCase(),
     text: keepText ? visibleText(element) : undefined,
     href: href && !href.startsWith('javascript:') ? maskUrl(href) : undefined,
-    elementId: keepAttributes ? element.id || undefined : undefined,
+    elementId: keepAttributes ? idOf(element) : undefined,
     name: keepAttributes ? clean(element.getAttribute('name')) : undefined,
     role: keepAttributes ? clean(element.getAttribute('role')) : knownRole(element),
     type: keepAttributes ? clean(element.getAttribute('type')) : knownType(element),

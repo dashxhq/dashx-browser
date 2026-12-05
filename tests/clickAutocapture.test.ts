@@ -181,6 +181,45 @@ describe('click autocapture', () => {
     expect(data[4]).toMatchObject({ text: 'Go' })
   })
 
+  it('leaves the text of opted-out, editable and field descendants out of a clickable', async () => {
+    render(`
+      <button id="pay">Pay <span class="dx-no-capture">Jane Doe</span></button>
+      <button id="save"><b>Sa</b>ve <span data-dx-no-capture>Jane Doe</span><div>now</div><script>void 0</script></button>
+      <div role="button" id="edit">Edit <span contenteditable>Jane Doe</span></div>
+      <div role="button" id="pick">Pick <select><option>Jane Doe</option></select><textarea>Jane Doe</textarea></div>
+      <button id="long">${'Lorem ipsum '.repeat(21)}4242 4242 4242 4242<span class="dx-no-capture">Jane Doe</span></button>
+    `)
+    makeClient()
+    for (const id of [ 'pay', 'save', 'edit', 'pick', 'long' ]) click(`#${id}`)
+    await flushTimers()
+
+    const data = clicks().map((event) => event.data)
+    expect(data.map((element) => element.elementId)).toEqual([ 'pay', 'save', 'edit', 'pick', 'long' ])
+    expect(data.map((element) => element.text)).toEqual([ 'Pay', 'Save now', 'Edit', 'Pick', undefined ])
+    expect(JSON.stringify(data)).not.toMatch(/Jane|4242/)
+  })
+
+  it('drops ids and class names that look like card or social security numbers', async () => {
+    render(`
+      <section id="123-45-6789" class="list 4242-4242-4242-4242">
+        <button id="ref-4242-4242-4242-4242" class="btn 123-45-6789 row">Go</button>
+      </section>
+    `)
+    makeClient()
+    click('button')
+    await flushTimers()
+
+    const [ event ] = clicks()
+    expect(event.data).toEqual({
+      eventType: 'click',
+      tagName: 'button',
+      text: 'Go',
+      classes: [ 'btn', 'row' ],
+      selector: 'section.list > button.btn.row',
+      path: '/start',
+    })
+  })
+
   it('never records the label of a field named like a card, password or one-time code field', async () => {
     const sensitive = [
       'cc_number', 'ccNumber', 'CCNumber', 'otp_code', 'otp', 'pin', 'cvv', 'ssn', 'password', 'newPassword2',
