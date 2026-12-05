@@ -99,6 +99,8 @@ const MAX_PROTECTED_SCAN = 2000
 
 const HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml'
 
+const XLINK_NAMESPACE = 'http://www.w3.org/1999/xlink'
+
 export type ElementMasking = {
   maskAllText?: boolean,
   maskAllElementAttributes?: boolean,
@@ -119,45 +121,88 @@ export type ElementData = {
   selector: string,
 }
 
-function isInteractive(element: Element): boolean {
-  const tag = element.tagName.toLowerCase()
-  if (tag === 'a') return element.hasAttribute('href')
-  if (tag === 'input') return CLICKABLE_INPUT_TYPES.has((element as HTMLInputElement).type)
-  if (INTERACTIVE_TAGS.has(tag)) return true
+type NativeFunction = (..._args: unknown[]) => unknown
 
-  const role = element.getAttribute('role')
-  return (role !== null && INTERACTIVE_ROLES.has(role)) || element.hasAttribute(CAPTURE_ATTRIBUTE)
+const nativeFunctions = new Map<string, NativeFunction | null>()
+
+// Read off the prototypes, not the node: a form's named controls shadow the form's own members
+// (`<input name="nodeType">`). The native functions also accept nodes adopted from another frame.
+function nativeFunction(owner: string, property: string): NativeFunction | null {
+  const key = `${owner}.${property}`
+  if (!nativeFunctions.has(key)) {
+    const constructor = (globalThis as unknown as Record<string, { prototype?: object } | undefined>)[owner]
+    const descriptor = constructor?.prototype ? Object.getOwnPropertyDescriptor(constructor.prototype, property) : undefined
+    const fn: unknown = descriptor?.get ?? descriptor?.value
+    nativeFunctions.set(key, typeof fn === 'function' ? fn as NativeFunction : null)
+  }
+  return nativeFunctions.get(key) ?? null
 }
 
-// Duck-typed rather than instanceof: a node adopted from an iframe keeps that frame's prototypes.
+function read<T>(owner: string, property: string, target: object): T | undefined {
+  return nativeFunction(owner, property)?.call(target) as T | undefined
+}
+
+function invoke<T>(owner: string, method: string, target: object, ...args: unknown[]): T | undefined {
+  return nativeFunction(owner, method)?.apply(target, args) as T | undefined
+}
+
+const nodeTypeOf = (node: object) => read<number>('Node', 'nodeType', node)
+const parentNodeOf = (node: object) => read<ParentNode | null>('Node', 'parentNode', node) ?? null
+const parentElementOf = (node: object) => read<Element | null>('Node', 'parentElement', node) ?? null
+const firstChildOf = (node: object) => read<Node | null>('Node', 'firstChild', node) ?? null
+const nextSiblingOf = (node: object) => read<Node | null>('Node', 'nextSibling', node) ?? null
+const previousSiblingOf = (node: object) => read<Node | null>('Node', 'previousSibling', node) ?? null
+const tagOf = (element: Element) => (read<string>('Element', 'tagName', element) ?? '').toLowerCase()
+const localNameOf = (element: Element) => read<string>('Element', 'localName', element)
+const rawIdOf = (element: Element) => read<string>('Element', 'id', element) ?? ''
+const attributeOf = (element: Element, name: string) => invoke<string | null>('Element', 'getAttribute', element, name) ?? null
+const hasAttribute = (element: Element, name: string) => invoke<boolean>('Element', 'hasAttribute', element, name) === true
+const shadowRootOf = (element: Element) => read<ShadowRoot | null>('Element', 'shadowRoot', element) ?? null
+const assignedSlotOf = (node: object) => read<Element | null>('Element', 'assignedSlot', node) ?? null
+const assignedNodesOf = (slot: Element) => invoke<Node[]>('HTMLSlotElement', 'assignedNodes', slot) ?? []
+const inputTypeOf = (element: Element) => read<string>('HTMLInputElement', 'type', element) ?? ''
+
+function classNamesOf(element: Element): string[] {
+  return Array.from(read<DOMTokenList>('Element', 'classList', element) ?? [])
+}
+
+// Safe for anything in an event path, including the window and document.
 function isElementNode(node: unknown): node is Element {
-  return typeof node === 'object' && node !== null && (node as Node).nodeType === Node.ELEMENT_NODE
+  if (typeof node !== 'object' || node === null) return false
+  try {
+    return nodeTypeOf(node) === Node.ELEMENT_NODE
+  } catch {
+    return false
+  }
 }
 
 function isHtmlElement(node: unknown): node is HTMLElement {
-  return isElementNode(node) && node.namespaceURI === HTML_NAMESPACE
+  return isElementNode(node) && read<string>('Element', 'namespaceURI', node) === HTML_NAMESPACE
 }
 
-function isShadowRoot(node: unknown): node is ShadowRoot {
-  return typeof node === 'object' && node !== null
-    && (node as Node).nodeType === Node.DOCUMENT_FRAGMENT_NODE && isElementNode((node as ShadowRoot).host)
+function shadowHostOf(node: unknown): Element | null {
+  if (typeof node !== 'object' || node === null) return null
+  try {
+    if (nodeTypeOf(node) !== Node.DOCUMENT_FRAGMENT_NODE) return null
+    const host = read<Element | null>('ShadowRoot', 'host', node)
+    return isElementNode(host) ? host : null
+  } catch {
+    return null
+  }
 }
 
-function shadowRootOf(element: Element): ShadowRoot | null {
-  return (element as { shadowRoot?: ShadowRoot | null }).shadowRoot ?? null
-}
+function isInteractive(element: Element): boolean {
+  const tag = tagOf(element)
+  if (tag === 'a') return hasAttribute(element, 'href')
+  if (tag === 'input') return CLICKABLE_INPUT_TYPES.has(inputTypeOf(element))
+  if (INTERACTIVE_TAGS.has(tag)) return true
 
-function assignedSlotOf(element: Element): Element | null {
-  return (element as { assignedSlot?: Element | null }).assignedSlot ?? null
-}
-
-function assignedElementsOf(slot: Element): Element[] {
-  const { assignedElements } = slot as { assignedElements?: HTMLSlotElement['assignedElements'] }
-  return typeof assignedElements === 'function' ? assignedElements.call(slot, { flatten: true }) : []
+  const role = attributeOf(element, 'role')
+  return (role !== null && INTERACTIVE_ROLES.has(role)) || hasAttribute(element, CAPTURE_ATTRIBUTE)
 }
 
 function isOptedOut(element: Element): boolean {
-  return element.classList.contains(NO_CAPTURE_CLASS) || element.hasAttribute(NO_CAPTURE_ATTRIBUTE)
+  return classNamesOf(element).includes(NO_CAPTURE_CLASS) || hasAttribute(element, NO_CAPTURE_ATTRIBUTE)
 }
 
 // Walks the composed path so a click inside an open shadow root is credited to its own element.
@@ -167,10 +212,11 @@ function elementPath(event: Event): Element[] {
   if (elements.length) return elements
 
   const elementsFromTarget: Element[] = []
-  let node = isElementNode(event.target) ? event.target : (event.target as Node | null)?.parentElement ?? null
+  const { target } = event
+  let node = isElementNode(target) ? target : target && typeof target === 'object' ? parentElementOf(target) : null
   while (node) {
     elementsFromTarget.push(node)
-    node = node.parentElement
+    node = parentElementOf(node)
   }
   return elementsFromTarget
 }
@@ -203,112 +249,125 @@ function hasSensitiveName(value: string | null): boolean {
 }
 
 function isSensitiveField(element: Element): boolean {
-  if (!FIELD_TAGS.has(element.tagName.toLowerCase())) return false
+  if (!FIELD_TAGS.has(tagOf(element))) return false
 
-  const autocomplete = (element.getAttribute('autocomplete') ?? '').toLowerCase().split(/\s+/)
+  const autocomplete = (attributeOf(element, 'autocomplete') ?? '').toLowerCase().split(/\s+/)
   return autocomplete.some((token) => SENSITIVE_AUTOCOMPLETE.has(token))
-    || hasSensitiveName(element.getAttribute('name'))
-    || hasSensitiveName(element.id)
+    || hasSensitiveName(attributeOf(element, 'name'))
+    || hasSensitiveName(rawIdOf(element))
 }
 
 function isEditable(element: Element): boolean {
   let node: Element | null = element
-  while (node && !isHtmlElement(node)) node = node.parentElement
-  return (node as { isContentEditable?: boolean } | null)?.isContentEditable === true
+  while (node && !isHtmlElement(node)) node = parentElementOf(node)
+  return node ? read<boolean>('HTMLElement', 'isContentEditable', node) === true : false
 }
 
 function isProtected(element: Element): boolean {
   if (isOptedOut(element)) return true
-  const tag = element.tagName.toLowerCase()
-  if (tag === 'input') return !BUTTON_INPUT_TYPES.has((element as HTMLInputElement).type)
+  const tag = tagOf(element)
+  if (tag === 'input') return !BUTTON_INPUT_TYPES.has(inputTypeOf(element))
   return tag === 'select' || tag === 'textarea' || (isHtmlElement(element) && isEditable(element))
 }
 
-// innerText cannot reliably leave such content out, so any of it suppresses the text. Fails closed
-// past MAX_PROTECTED_SCAN nodes.
+// innerText cannot reliably leave such content out, so any of it suppresses the text. Every node
+// reached, shadow roots and slot ancestry included, is charged once, and the scan fails closed
+// past MAX_PROTECTED_SCAN.
 function containsProtectedContent(element: Element): boolean {
-  const checked = new Set<Node>([ element ])
-  const slotAncestors = new Set<Element>()
-  const pending: Node[] = [ element ]
-  const overBudget = () => checked.size + slotAncestors.size > MAX_PROTECTED_SCAN
-
-  const projectedIntoOptedOut = (node: Element): boolean => {
-    let ancestor = assignedSlotOf(node)
-    while (ancestor && !slotAncestors.has(ancestor)) {
-      slotAncestors.add(ancestor)
-      if (overBudget() || isOptedOut(ancestor)) return true
-      ancestor = assignedSlotOf(ancestor) ?? ancestor.parentElement
-    }
-    return false
+  const charged = new Set<object>([ element ])
+  const pending: Element[] = []
+  let exhausted = false
+  const charge = (node: object): boolean => {
+    if (exhausted || charged.has(node)) return false
+    charged.add(node)
+    exhausted = charged.size > MAX_PROTECTED_SCAN
+    return !exhausted
   }
-  const enqueueRendered = (node: Element) => {
+
+  // A node charged earlier has been or will be checked for opt-out itself, along with what is above it.
+  const optedOutAbove = (start: Element | null): boolean => {
+    for (let ancestor = start; ancestor && charge(ancestor); ancestor = assignedSlotOf(ancestor) ?? parentElementOf(ancestor)) {
+      if (isOptedOut(ancestor)) return true
+    }
+    return exhausted
+  }
+  const queueChildren = (parent: object) => {
+    for (let child = firstChildOf(parent); child && !exhausted; child = nextSiblingOf(child)) {
+      if (charge(child) && nodeTypeOf(child) === Node.ELEMENT_NODE) pending.push(child as Element)
+    }
+  }
+  // Forwarded slots are followed one assignment at a time; fallback content counts only when nothing is assigned.
+  const queueRendered = (node: Element): boolean => {
     const root = shadowRootOf(node)
-    if (root && !checked.has(root)) {
-      checked.add(root)
-      pending.push(root)
+    if (root && charge(root)) queueChildren(root)
+    if (localNameOf(node) !== 'slot') {
+      queueChildren(node)
+      return exhausted
     }
-    if (node.localName === 'slot') pending.push(...assignedElementsOf(node).filter((assigned) => !checked.has(assigned)))
+    if (optedOutAbove(assignedSlotOf(node) ?? parentElementOf(node))) return true
+    const assigned = assignedNodesOf(node)
+    if (!assigned.length) queueChildren(node)
+    for (let index = 0; index < assigned.length && !exhausted; index += 1) {
+      const assignedNode = assigned[index]
+      if (charge(assignedNode) && nodeTypeOf(assignedNode) === Node.ELEMENT_NODE) pending.push(assignedNode as Element)
+    }
+    return exhausted
   }
-  const check = (node: Element): boolean => {
-    checked.add(node)
-    if (overBudget() || isProtected(node) || projectedIntoOptedOut(node)) return true
-    enqueueRendered(node)
-    return false
-  }
-  // A checked element's subtree is always walked with it, so it is never walked again.
-  const filter = { acceptNode: (node: Node) => (checked.has(node) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT) }
 
-  enqueueRendered(element)
+  if (queueRendered(element)) return true
   while (pending.length) {
-    const root = pending.pop()!
-    if (root !== element && isElementNode(root)) {
-      if (checked.has(root)) continue
-      if (check(root)) return true
-    }
-    const walker = element.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, filter)
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      if (check(node as Element)) return true
-    }
+    const node = pending.pop()!
+    if (isProtected(node) || optedOutAbove(assignedSlotOf(node)) || queueRendered(node)) return true
   }
-  return false
+  return exhausted
 }
 
 // Editable or holding protected content; read once per click since it walks the whole subtree.
+// A node the native accessors cannot read counts as protected.
 function isShielded(element: Element): boolean {
-  const tag = element.tagName.toLowerCase()
-  return isEditable(element) || tag === 'select' || tag === 'textarea' || containsProtectedContent(element)
+  try {
+    const tag = tagOf(element)
+    return isEditable(element) || tag === 'select' || tag === 'textarea' || containsProtectedContent(element)
+  } catch {
+    return true
+  }
 }
 
 // A field's value is what was typed, and a select's text is every option, so neither is recorded.
 function visibleText(element: Element): string | undefined {
-  const tag = element.tagName.toLowerCase()
+  const tag = tagOf(element)
   if (tag === 'select' || tag === 'textarea') return undefined
   if (tag === 'input') {
-    const input = element as HTMLInputElement
-    return BUTTON_INPUT_TYPES.has(input.type) ? clean(input.value) : undefined
+    return BUTTON_INPUT_TYPES.has(inputTypeOf(element)) ? clean(read<string>('HTMLInputElement', 'value', element)) : undefined
   }
-  return clean((element as HTMLElement).innerText || element.textContent)
+  const rendered = isHtmlElement(element) ? read<string>('HTMLElement', 'innerText', element) : undefined
+  return clean(rendered || read<string | null>('Node', 'textContent', element))
 }
 
 function idOf(element: Element): string | undefined {
-  return element.id && !SENSITIVE_TEXT.test(element.id) ? element.id : undefined
+  const id = rawIdOf(element)
+  return id && !SENSITIVE_TEXT.test(id) ? id : undefined
 }
 
 function classesOf(element: Element): string[] {
-  return Array.from(element.classList).filter((name) => name !== NO_CAPTURE_CLASS && !SENSITIVE_TEXT.test(name))
+  return classNamesOf(element).filter((name) => name !== NO_CAPTURE_CLASS && !SENSITIVE_TEXT.test(name))
 }
 
 function nthOfType(element: Element): number {
-  const siblings = element.parentNode ? Array.from(element.parentNode.children) : [ element ]
-  return siblings.filter((sibling) => sibling.tagName === element.tagName).indexOf(element) + 1
+  const tag = tagOf(element)
+  let position = 1
+  for (let sibling = previousSiblingOf(element); sibling; sibling = previousSiblingOf(sibling)) {
+    if (isElementNode(sibling) && tagOf(sibling) === tag) position += 1
+  }
+  return position
 }
 
 function escapeTag(tag: string): string {
-  return tag.replace(/[^a-zA-Z0-9_\-\u0080-\uFFFF]/g, (character) => `\\${character}`)
+  return tag.replace(/[^a-zA-Z0-9_\-\u0080-￿]/g, (character) => `\\${character}`)
 }
 
 function selectorPart(element: Element, structural: boolean): string {
-  const tag = escapeTag(element.tagName.toLowerCase())
+  const tag = escapeTag(tagOf(element))
   if (structural) return `${tag}:nth-of-type(${nthOfType(element)})`
   const elementId = idOf(element)
   const id = elementId ? `#${elementId}` : ''
@@ -323,35 +382,51 @@ function selectorFor(element: Element, structural: boolean): string {
   let depth = 0
   let current: Element | null = element
   while (current && depth < MAX_SELECTOR_DEPTH) {
-    const tag = current.tagName.toLowerCase()
+    const tag = tagOf(current)
     if (tag === 'html' || tag === 'body') break
     roots[0].unshift(selectorPart(current, structural))
     depth += 1
 
-    const root: ParentNode | null = current.parentNode
-    if (isShadowRoot(root)) {
+    const host = shadowHostOf(parentNodeOf(current))
+    if (host) {
       roots.unshift([])
-      current = root.host
+      current = host
     } else {
-      current = current.parentElement
+      current = parentElementOf(current)
     }
   }
   return roots.filter((parts) => parts.length).map((parts) => parts.join(' > ')).join(SHADOW_BOUNDARY)
 }
 
+// An SVG link's `href` is an SVGAnimatedString, so links are resolved from their attribute.
+function hrefOf(element: Element): string | undefined {
+  if (tagOf(element) !== 'a') return undefined
+  if (isHtmlElement(element)) {
+    const href = read<unknown>('HTMLAnchorElement', 'href', element)
+    return typeof href === 'string' ? href : undefined
+  }
+  const raw = attributeOf(element, 'href') ?? invoke<string | null>('Element', 'getAttributeNS', element, XLINK_NAMESPACE, 'href')
+  if (!raw) return undefined
+  try {
+    return new URL(raw, read<string>('Node', 'baseURI', element)).href
+  } catch {
+    return undefined
+  }
+}
+
 function knownRole(element: Element): string | undefined {
-  const roles = (element.getAttribute('role') ?? '').toLowerCase().split(/\s+/).filter((role) => ARIA_ROLES.has(role))
+  const roles = (attributeOf(element, 'role') ?? '').toLowerCase().split(/\s+/).filter((role) => ARIA_ROLES.has(role))
   return roles.length ? roles.join(' ') : undefined
 }
 
 function knownType(element: Element): string | undefined {
-  const type = element.getAttribute('type')?.trim().toLowerCase()
+  const type = attributeOf(element, 'type')?.trim().toLowerCase()
   return type && ELEMENT_TYPES.has(type) ? type : undefined
 }
 
 function dataAttributesOf(element: Element): Record<string, string> | undefined {
   const attributes: Record<string, string> = {}
-  for (const { name, value } of Array.from(element.attributes)) {
+  for (const { name, value } of Array.from(read<NamedNodeMap>('Element', 'attributes', element) ?? [])) {
     if (!name.startsWith('data-') || name === CAPTURE_ATTRIBUTE || name === CAPTURE_TEXT_ATTRIBUTE) continue
     const cleaned = clean(value)
     if (cleaned) attributes[name] = cleaned
@@ -367,25 +442,25 @@ function describe(
 ): ElementData {
   // The text opt-in counts on the clicked element only: on a container it would also expose text rendered into it later.
   const isClick = eventType === 'click'
-  const textOptIn = isClick && element.hasAttribute(CAPTURE_TEXT_ATTRIBUTE)
+  const textOptIn = isClick && hasAttribute(element, CAPTURE_TEXT_ATTRIBUTE)
   const keepLabel = !isSensitiveField(element)
     && (!masking.maskAllText || textOptIn)
     && !(isClick && isShielded(element))
   const keepText = keepLabel && isClick
   // Ids and classes are often built from record data, so masked elements are described by structure alone.
   const keepAttributes = !masking.maskAllElementAttributes
-  const href = keepAttributes && element.tagName.toLowerCase() === 'a' ? (element as HTMLAnchorElement).href : ''
+  const href = keepAttributes ? hrefOf(element) : undefined
   const classes = keepAttributes ? classesOf(element) : []
   const data: ElementData = {
     eventType,
-    tagName: element.tagName.toLowerCase(),
+    tagName: tagOf(element),
     text: keepText ? visibleText(element) : undefined,
     href: href && !href.startsWith('javascript:') ? maskUrl(href) : undefined,
     elementId: keepAttributes ? idOf(element) : undefined,
-    name: keepAttributes ? clean(element.getAttribute('name')) : undefined,
-    role: keepAttributes ? clean(element.getAttribute('role')) : knownRole(element),
-    type: keepAttributes ? clean(element.getAttribute('type')) : knownType(element),
-    ariaLabel: keepLabel ? clean(element.getAttribute('aria-label') ?? element.getAttribute('title')) : undefined,
+    name: keepAttributes ? clean(attributeOf(element, 'name')) : undefined,
+    role: keepAttributes ? clean(attributeOf(element, 'role')) : knownRole(element),
+    type: keepAttributes ? clean(attributeOf(element, 'type')) : knownType(element),
+    ariaLabel: keepLabel ? clean(attributeOf(element, 'aria-label') ?? attributeOf(element, 'title')) : undefined,
     classes: classes.length ? classes.slice(0, MAX_CLASSES) : undefined,
     dataAttributes: keepAttributes ? dataAttributesOf(element) : undefined,
     selector: selectorFor(element, !keepAttributes),
@@ -395,19 +470,24 @@ function describe(
 }
 
 // The nearest interactive element that was clicked, or `null` for a click on nothing
-// interactive or inside an opted-out subtree.
+// interactive or inside an opted-out subtree. Runs inside the page's own event dispatch, so a
+// failure drops the event instead of throwing.
 export function describeClick(
   event: Event,
   maskUrl: (_url: string) => string,
   masking: ElementMasking = {},
 ): ElementData | null {
-  const path = elementPath(event)
-  if (path.some(isOptedOut)) return null
+  try {
+    const path = elementPath(event)
+    if (path.some(isOptedOut)) return null
 
-  const index = path.findIndex(isInteractive)
-  if (index === -1) return null
+    const index = path.findIndex(isInteractive)
+    if (index === -1) return null
 
-  return describe(path[index], 'click', maskUrl, masking)
+    return describe(path[index], 'click', maskUrl, masking)
+  } catch {
+    return null
+  }
 }
 
 export function describeSubmit(
@@ -415,9 +495,13 @@ export function describeSubmit(
   maskUrl: (_url: string) => string,
   masking: ElementMasking = {},
 ): ElementData | null {
-  const path = elementPath(event)
-  const form = path[0]
-  if (!isHtmlElement(form) || form.localName !== 'form' || path.some(isOptedOut)) return null
+  try {
+    const path = elementPath(event)
+    const form = path[0]
+    if (!isHtmlElement(form) || localNameOf(form) !== 'form' || path.some(isOptedOut)) return null
 
-  return describe(form, 'submit', maskUrl, masking)
+    return describe(form, 'submit', maskUrl, masking)
+  } catch {
+    return null
+  }
 }

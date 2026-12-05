@@ -4,6 +4,7 @@ import { TITLE_SETTLE_MS } from '../src/autocapture'
 import Client from '../src/Client'
 import { FLUSH_INTERVAL_MS } from '../src/EventQueue'
 import type { QueuedEvent } from '../src/EventQueue'
+import { describeClick } from '../src/elements'
 import { MASKED } from '../src/privacy'
 import { endSession } from '../src/session'
 
@@ -327,8 +328,140 @@ describe('click autocapture', () => {
     expect(JSON.stringify(data)).not.toMatch(/Jane|Pay/)
   })
 
+  it('charges shadow roots, empty ones included, against the scan budget', async () => {
+    render(`
+      <button id="over" aria-label="Open">Open${'<x-host></x-host>'.repeat(1000)}</button>
+      <button id="fits" aria-label="Open">Open${'<x-host></x-host>'.repeat(999)}</button>
+    `)
+    document.querySelectorAll('x-host').forEach((host) => host.attachShadow({ mode: 'open' }))
+    makeClient()
+    click('#over')
+    click('#fits')
+    await flushTimers()
+
+    const data = clicks().map((event) => event.data)
+    expect(data[0]).not.toHaveProperty('text')
+    expect(data[0]).not.toHaveProperty('ariaLabel')
+    expect(data[1]).toMatchObject({ text: 'Open', ariaLabel: 'Open' })
+  })
+
+  it('fails closed on a slot assigned more nodes than the scan budget', async () => {
+    render(`<x-many>${'<span></span>'.repeat(3000)}</x-many>`)
+    const root = document.querySelector('x-many')!.attachShadow({ mode: 'open' })
+    root.innerHTML = '<button aria-label="Open">Open <slot></slot></button>'
+    makeClient()
+    root.querySelector('button')!.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }))
+    await flushTimers()
+
+    const [ event ] = clicks()
+    expect(event.data).toMatchObject({ tagName: 'button' })
+    expect(event.data).not.toHaveProperty('text')
+    expect(event.data).not.toHaveProperty('ariaLabel')
+  })
+
+  it('follows forwarded slots one assignment at a time and scans fallback content only when nothing is assigned', async () => {
+    render(`
+      <x-outer><span class="dx-no-capture">Jane Doe</span></x-outer>
+      <x-outer><input value="Jane Doe"></x-outer>
+      <x-outer><b>Visit</b></x-outer>
+      <x-fallback></x-fallback>
+      <x-fallback><b>Visit</b></x-fallback>
+    `)
+    const buttons = [
+      ...Array.from(document.querySelectorAll('x-outer')).map((outer) => {
+        const outerRoot = outer.attachShadow({ mode: 'open' })
+        outerRoot.innerHTML = '<x-inner><slot></slot></x-inner>'
+        const innerRoot = outerRoot.querySelector('x-inner')!.attachShadow({ mode: 'open' })
+        innerRoot.innerHTML = '<button aria-label="Open">Open <slot></slot></button>'
+        return innerRoot.querySelector('button')!
+      }),
+      ...Array.from(document.querySelectorAll('x-fallback')).map((host) => {
+        const root = host.attachShadow({ mode: 'open' })
+        root.innerHTML = '<button aria-label="Open">Open <slot><input value="Jane Doe"></slot></button>'
+        return root.querySelector('button')!
+      }),
+    ]
+    makeClient()
+    for (const button of buttons) button.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }))
+    await flushTimers()
+
+    const data = clicks().map((event) => event.data)
+    expect(data).toHaveLength(5)
+    for (const index of [ 0, 1, 3 ]) {
+      expect(data[index]).not.toHaveProperty('text')
+      expect(data[index]).not.toHaveProperty('ariaLabel')
+    }
+    for (const index of [ 2, 4 ]) expect(data[index]).toMatchObject({ text: 'Open', ariaLabel: 'Open' })
+  })
+
+  it('reads forms through native accessors, so named controls cannot shadow them, in any frame', async () => {
+    const members = [
+      'nodeType', 'namespaceURI', 'localName', 'tagName', 'id', 'classList', 'getAttribute', 'hasAttribute', 'attributes',
+      'parentNode', 'parentElement', 'firstChild', 'nextSibling', 'previousSibling', 'shadowRoot', 'assignedSlot',
+      'isContentEditable', 'textContent',
+    ]
+    const controls = members.map((member) => `<input type="hidden" name="${member}">`).join('')
+    // jsdom does not expose a form's named controls as properties the way browsers do, so own properties stand in.
+    const shadowMembers = (form: Element) => {
+      for (const member of members) {
+        Object.defineProperty(form, member, { configurable: true, get: () => form.querySelector(`[name="${member}"]`) })
+      }
+    }
+    const frame = document.createElement('iframe')
+    document.body.appendChild(frame)
+    const adopted = frame.contentDocument!.createElement('form')
+    adopted.id = 'adopted'
+    adopted.setAttribute('name', 'adopted')
+    adopted.innerHTML = controls
+    render(`
+      <form id="local" name="local">${controls}</form>
+      <div role="button" id="wrap" aria-label="Open">Open <form id="inner">${controls}<span data-dx-no-capture>Jane Doe</span></form></div>
+    `)
+    document.body.appendChild(adopted)
+    for (const form of Array.from(document.querySelectorAll('form'))) shadowMembers(form)
+    expect(adopted instanceof HTMLElement).toBe(false)
+    makeClient()
+    for (const id of [ 'local', 'adopted' ]) {
+      document.getElementById(id)!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    }
+    click('#wrap')
+    await flushTimers()
+
+    const data = clicks().map((event) => event.data)
+    expect(data).toEqual([
+      { eventType: 'submit', tagName: 'form', elementId: 'local', name: 'local', selector: 'form#local', path: '/start' },
+      { eventType: 'submit', tagName: 'form', elementId: 'adopted', name: 'adopted', selector: 'form#adopted', path: '/start' },
+      { eventType: 'click', tagName: 'div', elementId: 'wrap', role: 'button', selector: 'div#wrap', path: '/start' },
+    ])
+  })
+
+  it('resolves an svg link from its href attribute', async () => {
+    render('<svg><a id="docs" href="/docs"><text>Docs</text></a></svg>')
+    Object.defineProperty(document.getElementById('docs')!, 'href', { value: { baseVal: '/docs', animVal: '/docs' } })
+    const errors = vi.fn()
+    window.addEventListener('error', errors)
+    makeClient()
+    click('#docs text')
+    await flushTimers()
+    window.removeEventListener('error', errors)
+
+    expect(errors).not.toHaveBeenCalled()
+    expect(clicks()[0].data).toMatchObject({ tagName: 'a', elementId: 'docs', href: 'http://localhost:3000/docs', text: 'Docs' })
+  })
+
+  it('drops an event whose description fails instead of throwing into the page', () => {
+    render('<a id="go" href="/pricing">Go</a>')
+    const results: unknown[] = []
+    const listener = (event: Event) => results.push(describeClick(event, () => { throw new Error('mask failed') }))
+    document.addEventListener('click', listener)
+    click('#go')
+    document.removeEventListener('click', listener)
+
+    expect(results).toEqual([ null ])
+  })
+
   it('sends no text from a clickable too large to check', async () => {
-    render(`<button id="big">Open ${'<span></span>'.repeat(2001)}</button><button id="fits">Open ${'<span></span>'.repeat(1999)}</button>`)
+    render(`<button id="big">Open ${'<span></span>'.repeat(1999)}</button><button id="fits">Open ${'<span></span>'.repeat(1998)}</button>`)
     makeClient()
     click('#big')
     click('#fits')
