@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.17.0
+
+### Changed
+
+- **In-app read events update the cache instead of refetching every watched query.** `IN_APP_MESSAGE_READ` sets the cached message's `readAt` and refetches only the unread count; `IN_APP_MESSAGES_READ_ALL` marks loaded messages sent up to its `readAt` as read and refetches only the count. Queries registered with `registerWatchedQuery` are no longer refetched on read events, only when the socket opens.
+- **Watched-query refetches are coalesced.** Refetches requested close together (socket reopens, bursts of read events) run once, 250 ms after the first request. A pending read-event refetch is dropped when the account changes.
+- **`watchFetchInAppMessages` no longer reports an empty list while the first load is in flight.** Its first callback carries real data (or `[]` on an error), so consumers can tell loading from an empty inbox.
+
+### Fixed
+
+- **`trackMessage` no longer changes the unread count when the message is already in that state**, such as when the server's read event arrived first, and caches the submitted timestamp as `readAt`.
+- **`fetchMoreInAppMessages` no longer merges a page across a list reset.** A page that lands after the list was torn down, reopened or refetched from page 1, or after the account changed, is dropped and reported as `hasMore: true` so the next call retries; a call made during a page-1 refetch waits for it. Paging a list that belongs to the previous account returns `hasMore: false` without a request.
+- **In-app watchers created for one account no longer refetch after switching to another.**
+
 ## 0.16.0
 
 ### Added
