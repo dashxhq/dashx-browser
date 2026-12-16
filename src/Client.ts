@@ -76,6 +76,10 @@ const UPLOAD_RETRY_TIMEOUT = 3000
 // Page size for paginated in-app notification fetches (initial page + each loadMore).
 export const IN_APP_MESSAGES_PAGE_SIZE = 20
 
+const WATCHED_QUERY_REFETCH_DELAY_MS = 250
+
+type ReadAtChange = 'changed' | 'unchanged' | 'missing'
+
 // Hand-written (not in src/generated) because codegen introspects a deployed API; fold it
 // into the generated documents on the next codegen run against a backend that has it.
 const TrackAllMessagesDocument = gql`
@@ -560,9 +564,23 @@ class Client {
 
   #watchedQueries: Set<{ refetch: () => void | Promise<unknown>; name: string }> = new Set()
 
+  // Watched-query names (or every query, via `null`) waiting on `#refetchTimer`.
+  #pendingRefetch: Set<string> | null = new Set()
+
+  #refetchTimer: ReturnType<typeof setTimeout> | null = null
+
   // Highest in-app notification page currently loaded into the cache; `fetchMoreInAppMessages`
   // fetches the next one. Reset to 1 whenever the list is (re)fetched from the top.
   #inAppMessagesPage = 1
+
+  // Account the shared list observable was created for.
+  #inAppMessagesUid: string | null = null
+
+  // Bumped whenever the list is reset to page 1 (created, torn down, or a page-1 refetch
+  // starts or settles); a page fetched across a bump is dropped.
+  #inAppMessagesGeneration = 0
+
+  #inAppMessagesRefetch: Promise<unknown> | null = null
 
   // The single shared watched in-app notifications query, so `fetchMoreInAppMessages` can
   // page it with the same query rather than firing a separate one. Shared across all
@@ -658,10 +676,15 @@ class Client {
   }
 
   private set accountUid(uid: string | number | null) {
+    const previousUid = this.#accountUid
     if (uid == null) {
       this.#accountUid = uid
     } else {
       this.#accountUid = String(uid)
+    }
+
+    if (this.#accountUid !== previousUid) {
+      this.#cancelScheduledRefetch()
     }
 
     if (!this.#identityTokenProvider) {
@@ -954,11 +977,12 @@ class Client {
   }
 
   trackMessage({ id, status, timestamp }: TrackMessageParams) {
+    const submittedAt = timestamp || new Date().toISOString()
     const variables = {
       input: {
         id,
         status,
-        timestamp: timestamp || new Date().toISOString(),
+        timestamp: submittedAt,
       },
     }
 
@@ -969,51 +993,13 @@ class Client {
       }
 
       update = (cache: ApolloCache) => {
-        cache.writeFragment({
-          data: {
-            id,
-            readAt: status === 'UNREAD' ? null : new Date(),
-            __typename: 'Message',
-          },
-          fragment: gql`
-            fragment UpdateMessage on Message {
-              id
-              readAt
-            }
-          `,
-        })
+        const delta = status === 'READ' ? -1 : 1
+        const change = this.#writeMessageReadAt(cache, id, status === 'UNREAD' ? null : submittedAt)
 
-        const fetchInAppMessagesAggregateVariables = {
-          input: {
-            accountUid: this.#accountUid!,
-            filter: {
-              readAt: 'null',
-            },
-          },
+        // The read frame for this same change can land first and already have refreshed the count.
+        if (change !== 'unchanged') {
+          this.#adjustUnreadCount(cache, delta)
         }
-
-        const unreadMessagesAggregate = cache.readQuery({
-          query: FetchInAppMessagesAggregateDocument,
-          variables: fetchInAppMessagesAggregateVariables,
-        })
-
-        let counter = 0
-        if (status === 'READ') {
-          counter = -1
-        } else if (status === 'UNREAD') {
-          counter = 1
-        }
-
-        cache.writeQuery({
-          query: FetchInAppMessagesAggregateDocument,
-          data: {
-            messagesAggregate: {
-              __typename: 'FetchInAppMessagesAggregateResponse',
-              count: (unreadMessagesAggregate?.messagesAggregate?.count || 0) + counter,
-            },
-          },
-          variables: fetchInAppMessagesAggregateVariables,
-        })
       }
     }
 
@@ -1153,25 +1139,52 @@ class Client {
       throw new Error(UNIDENTIFIED_USER_ERROR)
     }
 
-    if (!this.#inAppMessagesObservable) {
+    const observable = this.#inAppMessagesObservable
+    if (!observable || this.#inAppMessagesUid !== this.#accountUid) {
       return { hasMore: false }
     }
 
-    const nextPage = this.#inAppMessagesPage + 1
+    if (this.#inAppMessagesRefetch) {
+      await this.#inAppMessagesRefetch.catch(() => {})
+      if (this.#inAppMessagesObservable !== observable || this.#inAppMessagesUid !== this.#accountUid) {
+        return { hasMore: true }
+      }
+    }
+    const generation = this.#inAppMessagesGeneration
 
-    const result = await this.#inAppMessagesObservable.fetchMore({
-      variables: {
-        input: {
-          accountUid: this.#accountUid,
-          limit: IN_APP_MESSAGES_PAGE_SIZE,
-          page: nextPage,
-        },
+    const nextPage = this.#inAppMessagesPage + 1
+    const variables = {
+      input: {
+        accountUid: this.#accountUid,
+        limit: IN_APP_MESSAGES_PAGE_SIZE,
+        page: nextPage,
       },
+    }
+
+    // Fetched outside the cache and merged only if the list wasn't reset meanwhile: a page
+    // that lands after a reset to page 1 would append out of order.
+    const result = await this.graphqlClient.query({
+      query: FetchInAppMessagesDocument,
+      variables,
+      fetchPolicy: 'no-cache',
+      // A deduplicated call could be handed a response requested before a reset.
+      context: { queryDeduplication: false },
     })
 
+    // Discarded, not exhausted: report more so the next scroll retries from the new cursor.
+    if (this.#inAppMessagesGeneration !== generation || this.#accountUid !== variables.input.accountUid) {
+      return { hasMore: true }
+    }
+
+    const messages = result.data?.messages ?? []
+    this.graphqlClient.cache.writeQuery({
+      query: FetchInAppMessagesDocument,
+      variables,
+      data: { messages: messages.map((message) => ({ ...message, __typename: 'Message' as const })) },
+    })
     this.#inAppMessagesPage = nextPage
 
-    return { hasMore: (result.data?.messages ?? []).length === IN_APP_MESSAGES_PAGE_SIZE }
+    return { hasMore: messages.length === IN_APP_MESSAGES_PAGE_SIZE }
   }
 
   addInAppMessageToCache(message: InAppMessageData): void {
@@ -1229,6 +1242,103 @@ class Client {
     })
   }
 
+  // Patches a message's readAt in the cache. 'missing' means the message isn't cached.
+  #writeMessageReadAt(
+    cache: ApolloCache,
+    id: string,
+    readAt: Date | string | null,
+    { replaceTimestamp = false }: { replaceTimestamp?: boolean } = {},
+  ): ReadAtChange {
+    const fragment = gql`
+      fragment UpdateMessage on Message {
+        id
+        readAt
+      }
+    `
+    const cacheId = cache.identify({ __typename: 'Message', id })
+    const existing = cacheId
+      ? cache.readFragment<{ id: string; readAt: string | null }>({ id: cacheId, fragment })
+      : null
+
+    if (!existing) return 'missing'
+    if (Boolean(existing.readAt) === Boolean(readAt)) {
+      if (replaceTimestamp && readAt && existing.readAt !== readAt) {
+        cache.writeFragment({ data: { id, readAt, __typename: 'Message' }, fragment })
+      }
+      return 'unchanged'
+    }
+
+    cache.writeFragment({
+      data: { id, readAt, __typename: 'Message' },
+      fragment,
+    })
+
+    return 'changed'
+  }
+
+  #unreadAggregateVariables() {
+    return {
+      input: {
+        accountUid: this.#accountUid!,
+        filter: {
+          readAt: 'null',
+        },
+      },
+    }
+  }
+
+  // No-op until the unread count has been loaded, so a guess never seeds the cache.
+  #adjustUnreadCount(cache: ApolloCache, delta: number): void {
+    const variables = this.#unreadAggregateVariables()
+    const current = cache.readQuery({ query: FetchInAppMessagesAggregateDocument, variables })
+    const count = current?.messagesAggregate?.count
+    if (count == null) return
+
+    cache.writeQuery({
+      query: FetchInAppMessagesAggregateDocument,
+      data: {
+        messagesAggregate: {
+          __typename: 'FetchInAppMessagesAggregateResponse',
+          count: Math.max(0, count + delta),
+        },
+      },
+      variables,
+    })
+  }
+
+  // The count is refetched rather than adjusted: a cached row can be from an older snapshot
+  // than the cached count, so a local delta can double-count.
+  private handleInAppMessageRead({ id, readAt }: InAppMessageReadData): void {
+    if (!this.#accountUid) return
+
+    this.#writeMessageReadAt(this.graphqlClient.cache, id, readAt ?? null, { replaceTimestamp: true })
+    this.scheduleWatchedQueryRefetch([ 'watchFetchInAppMessagesAggregate' ])
+  }
+
+  // Unloaded messages can be unread too, so only the count is refetched.
+  private handleInAppMessagesReadAll({ readAt }: { readAt: string }): void {
+    if (!this.#accountUid) return
+
+    const { cache } = this.graphqlClient
+    const existingMessages = cache.readQuery({
+      query: FetchInAppMessagesDocument,
+      variables: { input: { accountUid: this.#accountUid } },
+    })
+    const watermark = new Date(readAt).getTime()
+
+    cache.batch({
+      update: (c) => {
+        existingMessages?.messages?.forEach((message) => {
+          if (message.readAt || !message.sentAt) return
+          if (new Date(message.sentAt).getTime() > watermark) return
+          this.#writeMessageReadAt(c, message.id, readAt)
+        })
+      },
+    })
+
+    this.scheduleWatchedQueryRefetch([ 'watchFetchInAppMessagesAggregate' ])
+  }
+
   watchFetchInAppMessages(callback: (_data: InAppMessages) => void): () => void {
     if (!this.#accountUid) {
       throw new Error(UNIDENTIFIED_USER_ERROR)
@@ -1240,6 +1350,8 @@ class Client {
     // a still-active one.
     if (!this.#inAppMessagesObservable) {
       this.#inAppMessagesPage = 1
+      this.#inAppMessagesGeneration += 1
+      this.#inAppMessagesUid = this.#accountUid
 
       this.#inAppMessagesObservable = this.graphqlClient.watchQuery({
         query: FetchInAppMessagesDocument,
@@ -1255,9 +1367,20 @@ class Client {
       // Register for automatic refetch on WebSocket reconnection. Refetch reloads page 1
       // (the merge policy replaces on page <= 1), so reset the cursor to match - any pages
       // loaded via fetchMoreInAppMessages are dropped and re-pulled on demand.
+      const watchedUid = this.#accountUid
       this.registerWatchedQuery(() => {
+        if (this.#accountUid !== watchedUid) return undefined
+        const observable = this.#inAppMessagesObservable
+        if (!observable) return undefined
+
         this.#inAppMessagesPage = 1
-        return this.#inAppMessagesObservable?.refetch()
+        this.#inAppMessagesGeneration += 1
+        const refetch = observable.refetch().finally(() => {
+          if (this.#inAppMessagesObservable !== observable) return
+          this.#inAppMessagesRefetch = null
+        })
+        this.#inAppMessagesRefetch = refetch
+        return refetch
       }, 'watchFetchInAppMessages')
     }
 
@@ -1265,6 +1388,9 @@ class Client {
 
     const subscription = this.#inAppMessagesObservable.subscribe({
       next: (_response: any) => {
+        // Apollo's first emission on a cold cache is a data-less loading placeholder;
+        // passing it on as [] would read as an empty inbox.
+        if (_response.data === undefined && _response.loading) return
         callback(_response.data?.messages ?? [])
       },
       error: (_err: any) => {
@@ -1281,6 +1407,9 @@ class Client {
       if (this.#inAppMessagesWatcherCount <= 0) {
         this.#inAppMessagesWatcherCount = 0
         this.#inAppMessagesObservable = null
+        this.#inAppMessagesUid = null
+        this.#inAppMessagesRefetch = null
+        this.#inAppMessagesGeneration += 1
         this.unregisterWatchedQuery('watchFetchInAppMessages')
       }
     }
@@ -1306,7 +1435,12 @@ class Client {
     })
 
     // Register this query for automatic refetch on WebSocket reconnection
-    this.registerWatchedQuery(() => observableQuery.refetch(), 'watchFetchInAppMessagesAggregate')
+    // A watcher bound to a previous account would query it with the new account's token.
+    const watchedUid = this.#accountUid
+    this.registerWatchedQuery(
+      () => (this.#accountUid === watchedUid ? observableQuery.refetch() : undefined),
+      'watchFetchInAppMessagesAggregate',
+    )
 
     const subscription = observableQuery.subscribe({
       next(_response: any) {
@@ -2374,8 +2508,10 @@ class Client {
   // network is often still flaky, so a failed refetch is expected: log it, never let it
   // escape. `refetch` runs synchronously so callbacks that reset state before refetching
   // (see watchFetchInAppMessages) take effect in the same tick.
-  private refetchWatchedQueries(): void {
+  private refetchWatchedQueries(names: Set<string> | null = null): void {
     this.#watchedQueries.forEach(({ refetch, name }) => {
+      if (names && !names.has(name)) return
+
       const logError = (error: unknown) => {
         this.logger.error(`Error refetching ${name}:`, error)
       }
@@ -2386,6 +2522,33 @@ class Client {
         logError(error)
       }
     })
+  }
+
+  // Merges refetch requests that arrive close together (a reconnect flap, a burst of read
+  // frames) into one round. Omitting `names` refetches every watched query.
+  private scheduleWatchedQueryRefetch(names?: string[]): void {
+    if (!names) {
+      this.#pendingRefetch = null
+    } else if (this.#pendingRefetch) {
+      names.forEach((name) => this.#pendingRefetch!.add(name))
+    }
+
+    if (this.#refetchTimer) return
+
+    this.#refetchTimer = setTimeout(() => {
+      const pending = this.#pendingRefetch
+      this.#refetchTimer = null
+      this.#pendingRefetch = new Set()
+      this.refetchWatchedQueries(pending)
+    }, WATCHED_QUERY_REFETCH_DELAY_MS)
+  }
+
+  // A pending full refetch (a reconnect) still runs: account-independent watchers need it.
+  #cancelScheduledRefetch(): void {
+    if (!this.#pendingRefetch) return
+    if (this.#refetchTimer) clearTimeout(this.#refetchTimer)
+    this.#refetchTimer = null
+    this.#pendingRefetch = new Set()
   }
 
   // Delivery tracking is fire-and-forget: the message is already in the user's hands, so a
@@ -2686,9 +2849,7 @@ class Client {
         // Re-send tracked chat channel subscriptions (first connect + every reconnect)
         this.resubscribeChatChannels(wsManager)
         // Trigger refetch of all watched queries when WebSocket connects
-        setTimeout(() => {
-          this.refetchWatchedQueries()
-        }, 100)
+        this.scheduleWatchedQueryRefetch()
         options?.onOpen?.()
       },
       onMessage: (event: MessageEvent) => {
@@ -2812,12 +2973,11 @@ class Client {
         break
 
       case WebsocketMessage.IN_APP_MESSAGE_READ:
+        this.handleInAppMessageRead(_message.data)
+        break
+
       case WebsocketMessage.IN_APP_MESSAGES_READ_ALL:
-        // A read/unread change (from another tab or this account elsewhere) - single
-        // message or bulk mark-all. Refresh the watched in-app queries so the message
-        // list's read state and the unread badge converge across all of the account's
-        // open tabs.
-        this.refetchWatchedQueries()
+        this.handleInAppMessagesReadAll(_message.data)
         break
 
       default:
