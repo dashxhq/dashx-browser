@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **The unread count stops at 100 by default.** `watchFetchInAppMessagesAggregate` callbacks now receive `(count, precision)`: `precision` is `'AT_LEAST'` when more than `count` messages are unread, so with the default cap show "99+" instead of waiting on a full count. Set `inAppUnreadCountMax` on the client to change the cap (1 to 1000), or to `null` to count exactly. Marking a message read while the count is capped subtracts one and keeps `'AT_LEAST'`, which stays true, and a message arriving before the count has loaded no longer seeds it. Needs a DashX API whose `fetchInAppMessagesAggregate` takes `maxCount` and returns `precision`, also when the cap is `null`.
+
+### Fixed
+
+- **Stopping one `watchFetchInAppMessagesAggregate` watcher no longer stops the others from refetching** on reconnects and read events.
+- **`trackMessage` and `trackAllMessages` update the unread count of the account that called them**, even if the account changed before the request finished.
+
 ## 0.17.0
 
 ### Changed

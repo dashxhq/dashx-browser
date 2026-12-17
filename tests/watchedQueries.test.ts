@@ -127,9 +127,20 @@ describe('watchFetchInAppMessagesAggregate', () => {
     const callback = vi.fn()
 
     client.watchFetchInAppMessagesAggregate(callback)
-    harness.emit({ data: { messagesAggregate: { count: 4 } } })
+    harness.emit({ data: { messagesAggregate: { count: 4, precision: 'EXACT' } } })
 
-    expect(callback).toHaveBeenCalledWith(4)
+    expect(callback).toHaveBeenCalledWith(4, 'EXACT')
+  })
+
+  it('reports a capped count as AT_LEAST', () => {
+    const client = makeClient()
+    const harness = stubWatchQuery(client)
+    const callback = vi.fn()
+
+    client.watchFetchInAppMessagesAggregate(callback)
+    harness.emit({ data: { messagesAggregate: { count: 100, precision: 'AT_LEAST' } } })
+
+    expect(callback).toHaveBeenCalledWith(100, 'AT_LEAST')
   })
 
   it('reports zero when the server genuinely says zero', () => {
@@ -138,9 +149,9 @@ describe('watchFetchInAppMessagesAggregate', () => {
     const callback = vi.fn()
 
     client.watchFetchInAppMessagesAggregate(callback)
-    harness.emit({ data: { messagesAggregate: { count: 0 } } })
+    harness.emit({ data: { messagesAggregate: { count: 0, precision: 'EXACT' } } })
 
-    expect(callback).toHaveBeenCalledWith(0)
+    expect(callback).toHaveBeenCalledWith(0, 'EXACT')
   })
 
   it('keeps the last known count when a failed refetch emits without data', () => {
@@ -169,7 +180,7 @@ describe('watchFetchInAppMessagesAggregate', () => {
     client.watchFetchInAppMessagesAggregate(callback)
     harness.fail(new Error('Failed to fetch'))
 
-    expect(callback).toHaveBeenCalledWith(0)
+    expect(callback).toHaveBeenCalledWith(0, 'EXACT')
   })
 })
 

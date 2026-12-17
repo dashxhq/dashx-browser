@@ -2,6 +2,7 @@ import Client, {
   WebsocketMessage,
   isTerminalCloseCode,
   IN_APP_MESSAGES_PAGE_SIZE,
+  DEFAULT_IN_APP_UNREAD_COUNT_MAX,
   TERMINAL_CLOSE_CODE_MIN,
   TERMINAL_CLOSE_CODE_MAX,
 } from './Client'
@@ -45,7 +46,7 @@ import type {
 import type { WebSocketOptions, QueuedMessage } from './WebSocketManager'
 import type { AutocaptureOptions } from './autocapture'
 import type { BeforeSend, CapturedEvent } from './privacy'
-import type { ContactKind, ContactStatus, TrackMessageStatus } from './generated'
+import type { ContactKind, ContactStatus, CountPrecision, TrackMessageStatus } from './generated'
 
 let instance: Client | null = null
 
@@ -89,7 +90,7 @@ const DashX = {
   fetchMoreInAppMessages() { return ensureConfigured().fetchMoreInAppMessages() },
   addInAppMessageToCache(message: InAppMessageData) { return ensureConfigured().addInAppMessageToCache(message) },
   watchFetchInAppMessages(callback: (_data: InAppMessages) => void) { return ensureConfigured().watchFetchInAppMessages(callback) },
-  watchFetchInAppMessagesAggregate(callback: (_data: number) => void) { return ensureConfigured().watchFetchInAppMessagesAggregate(callback) },
+  watchFetchInAppMessagesAggregate(callback: Parameters<Client['watchFetchInAppMessagesAggregate']>[0]) { return ensureConfigured().watchFetchInAppMessagesAggregate(callback) },
   onInAppMessage(callback: (_message: InAppMessageData) => void) { return ensureConfigured().onInAppMessage(callback) },
 
   // Push Notifications
@@ -172,6 +173,7 @@ export {
   WebSocketManager,
   isTerminalCloseCode,
   IN_APP_MESSAGES_PAGE_SIZE,
+  DEFAULT_IN_APP_UNREAD_COUNT_MAX,
   TERMINAL_CLOSE_CODE_MIN,
   TERMINAL_CLOSE_CODE_MAX,
   ReadyState,
@@ -195,6 +197,7 @@ export type {
   WebSocketConnectionOptions,
   ContactKind,
   ContactStatus,
+  CountPrecision,
   DashXPushPayload,
   FetchInAppChatConversationArgs,
   LoadInAppChatAgentArgs,

@@ -52,6 +52,7 @@ import {
 } from './generated'
 import type {
   ContactStubInput,
+  CountPrecision,
   FetchInAppMessagesQuery,
   FetchInAppMessagesQueryVariables,
   FetchProductVariantReleaseQuery,
@@ -75,6 +76,17 @@ const UPLOAD_RETRY_TIMEOUT = 3000
 
 // Page size for paginated in-app notification fetches (initial page + each loadMore).
 export const IN_APP_MESSAGES_PAGE_SIZE = 20
+
+export const DEFAULT_IN_APP_UNREAD_COUNT_MAX = 100
+
+// Mirrors the server's clamp, so a locally adjusted count never passes what a refetch returns.
+const IN_APP_UNREAD_COUNT_MAX_LIMIT = 1000
+
+function normalizeUnreadCountMax(max: number | null): number | null {
+  if (max === null) return null
+  if (!Number.isFinite(max)) return DEFAULT_IN_APP_UNREAD_COUNT_MAX
+  return Math.min(IN_APP_UNREAD_COUNT_MAX_LIMIT, Math.max(1, Math.trunc(max)))
+}
 
 const WATCHED_QUERY_REFETCH_DELAY_MS = 250
 
@@ -197,6 +209,9 @@ type ClientParams = {
   // so another client on the page keeps its own. Such a client also keeps its account uid and
   // anonymous uid in memory only, so it never acts as the page's stored visitor.
   identityTokenProvider?: () => Promise<string>,
+  // The unread count stops at this many (at most 1000) and reports `AT_LEAST` past it, so a
+  // badge showing "99+" never waits on a full count. `null` counts exactly.
+  inAppUnreadCountMax?: number | null,
 }
 
 type IdentifyParams = Record<string, any>
@@ -621,6 +636,8 @@ class Client {
 
   #beforeSend: BeforeSend | BeforeSend[] | undefined
 
+  #inAppUnreadCountMax: number | null
+
   private logger = createLogger('CLIENT')
 
   constructor({
@@ -635,6 +652,7 @@ class Client {
     customPersonalDataProperties = [],
     beforeSend,
     identityTokenProvider,
+    inAppUnreadCountMax = DEFAULT_IN_APP_UNREAD_COUNT_MAX,
   }: ClientParams) {
     this.baseUri = baseUri
     this.realtimeBaseUri = realtimeBaseUri
@@ -647,6 +665,7 @@ class Client {
       : []
     this.#beforeSend = beforeSend
     this.#identityTokenProvider = identityTokenProvider ?? null
+    this.#inAppUnreadCountMax = normalizeUnreadCountMax(inAppUnreadCountMax)
     this.context = generateContext()
     this.loadIdentity()
     this.initGraphqlClient()
@@ -992,13 +1011,14 @@ class Client {
         throw new Error(UNIDENTIFIED_USER_ERROR)
       }
 
+      const accountUid = this.#accountUid
       update = (cache: ApolloCache) => {
         const delta = status === 'READ' ? -1 : 1
         const change = this.#writeMessageReadAt(cache, id, status === 'UNREAD' ? null : submittedAt)
 
         // The read frame for this same change can land first and already have refreshed the count.
         if (change !== 'unchanged') {
-          this.#adjustUnreadCount(cache, delta)
+          this.#adjustUnreadCount(cache, delta, accountUid)
         }
       }
     }
@@ -1064,23 +1084,7 @@ class Client {
       // unloaded unread messages may be newer than the watermark - so leave the aggregate
       // alone; the server's read-all frame refetches it once the bulk write lands.
       if (!timestamp) {
-        cache.writeQuery({
-          query: FetchInAppMessagesAggregateDocument,
-          data: {
-            messagesAggregate: {
-              __typename: 'FetchInAppMessagesAggregateResponse',
-              count: remainingUnread,
-            },
-          },
-          variables: {
-            input: {
-              accountUid,
-              filter: {
-                readAt: 'null',
-              },
-            },
-          },
-        })
+        this.#writeUnreadCount(cache, remainingUnread, 'EXACT', accountUid)
       }
     }
 
@@ -1106,15 +1110,6 @@ class Client {
       },
     }
 
-    const fetchInAppMessagesAggregateVariables = {
-      input: {
-        accountUid: this.#accountUid,
-        filter: {
-          readAt: 'null',
-        },
-      },
-    }
-
     const [ messagesResult ] = await Promise.all([
       this.graphqlClient.query({
         query: FetchInAppMessagesDocument,
@@ -1123,7 +1118,8 @@ class Client {
       }),
       this.graphqlClient.query({
         query: FetchInAppMessagesAggregateDocument,
-        variables: fetchInAppMessagesAggregateVariables,
+        variables: this.#unreadAggregateVariables(),
+        fetchPolicy: 'network-only',
       }),
     ])
 
@@ -1216,30 +1212,7 @@ class Client {
       variables: fetchInAppMessagesVariables,
     })
 
-    const fetchInAppMessagesAggregateVariables = {
-      input: {
-        ...fetchInAppMessagesVariables.input,
-        filter: {
-          readAt: 'null',
-        },
-      },
-    }
-
-    const unreadMessagesAggregate = this.graphqlClient.readQuery({
-      query: FetchInAppMessagesAggregateDocument,
-      variables: fetchInAppMessagesAggregateVariables,
-    })
-
-    this.graphqlClient.writeQuery({
-      query: FetchInAppMessagesAggregateDocument,
-      data: {
-        messagesAggregate: {
-          __typename: 'FetchInAppMessagesAggregateResponse',
-          count: (unreadMessagesAggregate?.messagesAggregate?.count || 0) + 1,
-        },
-      },
-      variables: fetchInAppMessagesAggregateVariables,
-    })
+    this.#adjustUnreadCount(this.graphqlClient.cache, 1)
   }
 
   // Patches a message's readAt in the cache. 'missing' means the message isn't cached.
@@ -1276,34 +1249,47 @@ class Client {
     return 'changed'
   }
 
-  #unreadAggregateVariables() {
+  #unreadAggregateVariables(accountUid: string = this.#accountUid!) {
     return {
       input: {
-        accountUid: this.#accountUid!,
+        accountUid,
         filter: {
           readAt: 'null',
         },
+        maxCount: this.#inAppUnreadCountMax,
       },
     }
   }
 
-  // No-op until the unread count has been loaded, so a guess never seeds the cache.
-  #adjustUnreadCount(cache: ApolloCache, delta: number): void {
-    const variables = this.#unreadAggregateVariables()
-    const current = cache.readQuery({ query: FetchInAppMessagesAggregateDocument, variables })
-    const count = current?.messagesAggregate?.count
-    if (count == null) return
-
+  #writeUnreadCount(
+    cache: ApolloCache,
+    count: number,
+    precision: CountPrecision,
+    accountUid: string = this.#accountUid!,
+  ): void {
+    const max = this.#inAppUnreadCountMax
+    const capped = max != null && count > max
     cache.writeQuery({
       query: FetchInAppMessagesAggregateDocument,
       data: {
         messagesAggregate: {
           __typename: 'FetchInAppMessagesAggregateResponse',
-          count: Math.max(0, count + delta),
+          count: capped ? max : Math.max(0, count),
+          precision: capped ? 'AT_LEAST' : precision,
         },
       },
-      variables,
+      variables: this.#unreadAggregateVariables(accountUid),
     })
+  }
+
+  // No-op until the unread count has been loaded, so a guess never seeds the cache.
+  #adjustUnreadCount(cache: ApolloCache, delta: number, accountUid: string = this.#accountUid!): void {
+    const variables = this.#unreadAggregateVariables(accountUid)
+    const current = cache.readQuery({ query: FetchInAppMessagesAggregateDocument, variables })?.messagesAggregate
+    if (current?.count == null) return
+
+    // `AT_LEAST` means more than `count` are unread, which still holds after subtracting a read.
+    this.#writeUnreadCount(cache, current.count + delta, current.precision, accountUid)
   }
 
   // The count is refetched rather than adjusted: a cached row can be from an older snapshot
@@ -1415,19 +1401,15 @@ class Client {
     }
   }
 
-  watchFetchInAppMessagesAggregate(callback: (_data: number) => void): () => void {
+  // `precision` is `AT_LEAST` when more than `count` are unread (see `inAppUnreadCountMax`).
+  watchFetchInAppMessagesAggregate(
+    callback: (_count: number, _precision: CountPrecision) => void,
+  ): () => void {
     if (!this.#accountUid) {
       throw new Error(UNIDENTIFIED_USER_ERROR)
     }
 
-    const variables = {
-      input: {
-        accountUid: this.#accountUid,
-        filter: {
-          readAt: 'null',
-        },
-      },
-    }
+    const variables = this.#unreadAggregateVariables()
 
     const observableQuery = this.graphqlClient.watchQuery({
       query: FetchInAppMessagesAggregateDocument,
@@ -1437,7 +1419,8 @@ class Client {
     // Register this query for automatic refetch on WebSocket reconnection
     // A watcher bound to a previous account would query it with the new account's token.
     const watchedUid = this.#accountUid
-    this.registerWatchedQuery(
+    // Several consumers can watch the count; closing one must not stop the others' refetches.
+    const unregister = this.#addWatchedQuery(
       () => (this.#accountUid === watchedUid ? observableQuery.refetch() : undefined),
       'watchFetchInAppMessagesAggregate',
     )
@@ -1446,20 +1429,20 @@ class Client {
       next(_response: any) {
         // A refetch that fails mid-flight emits without data; keep the last known count
         // rather than flashing the badge to 0.
-        const count = _response.data?.messagesAggregate?.count
-        if (count != null) {
-          callback(count)
+        const aggregate = _response.data?.messagesAggregate
+        if (aggregate?.count != null) {
+          callback(aggregate.count, aggregate.precision ?? 'EXACT')
         }
       },
       error: (_err: any) => {
         this.logger.error(_err)
-        callback(0)
+        callback(0, 'EXACT')
       },
     })
 
     return () => {
       subscription.unsubscribe()
-      this.unregisterWatchedQuery('watchFetchInAppMessagesAggregate')
+      unregister()
     }
   }
 
@@ -2493,7 +2476,14 @@ class Client {
   // Register a watched query for automatic refetch on WebSocket reconnection.
   // `refetch` may return the refetch promise so rejections can be handled centrally.
   registerWatchedQuery(refetch: () => void | Promise<unknown>, name: string): void {
-    this.#watchedQueries.add({ refetch, name })
+    this.#addWatchedQuery(refetch, name)
+  }
+
+  // Unlike `unregisterWatchedQuery`, the returned function removes only this entry.
+  #addWatchedQuery(refetch: () => void | Promise<unknown>, name: string): () => void {
+    const entry = { refetch, name }
+    this.#watchedQueries.add(entry)
+    return () => { this.#watchedQueries.delete(entry) }
   }
 
   unregisterWatchedQuery(name: string): void {
