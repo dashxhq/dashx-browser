@@ -4,7 +4,7 @@ import { Client, WebsocketMessage } from '../src/index'
 import { FetchInAppMessagesAggregateDocument, FetchInAppMessagesDocument } from '../src/generated'
 
 const ACCOUNT_UID = 'user-1'
-const aggregateVariables = { input: { accountUid: ACCOUNT_UID, filter: { readAt: 'null' } } }
+const aggregateVariables = { input: { accountUid: ACCOUNT_UID, filter: { readAt: 'null' }, maxCount: 100 } }
 
 function makeClient() {
   const client = new Client({ publicKey: 'pk_test', targetEnvironment: 'test' })
@@ -16,7 +16,12 @@ function message(id: string, sentAt: string, readAt: string | null = null) {
   return { __typename: 'Message', id, sentAt, readAt, renderedContent: {} }
 }
 
-function seed(client: Client, messages: ReturnType<typeof message>[], count: number | null) {
+function seed(
+  client: Client,
+  messages: ReturnType<typeof message>[],
+  count: number | null,
+  precision: 'EXACT' | 'AT_LEAST' = 'EXACT',
+) {
   const { cache } = (client as any).graphqlClient
   cache.writeQuery({
     query: FetchInAppMessagesDocument,
@@ -27,7 +32,7 @@ function seed(client: Client, messages: ReturnType<typeof message>[], count: num
     cache.writeQuery({
       query: FetchInAppMessagesAggregateDocument,
       variables: aggregateVariables,
-      data: { messagesAggregate: { __typename: 'FetchInAppMessagesAggregateResponse', count } },
+      data: { messagesAggregate: { __typename: 'FetchInAppMessagesAggregateResponse', count, precision } },
     })
   }
 }
@@ -142,6 +147,19 @@ describe('trackMessage', () => {
     expect(readState(client)).toEqual({ readAt: { m1: '2026-12-03T00:00:01Z' }, count: 1 })
   })
 
+  it('keeps a capped count a lower bound when a message is read', () => {
+    const client = makeClient()
+    seed(client, [ message('m1', '2026-12-01T00:00:00Z') ], 100, 'AT_LEAST')
+    const runUpdate = captureUpdate(client)
+
+    client.trackMessage({ id: 'm1', status: 'READ', timestamp: '2026-12-03T00:00:00Z' })
+    runUpdate()
+
+    const { cache } = (client as any).graphqlClient
+    expect(cache.readQuery({ query: FetchInAppMessagesAggregateDocument, variables: aggregateVariables })
+      ?.messagesAggregate).toMatchObject({ count: 99, precision: 'AT_LEAST' })
+  })
+
   it('leaves the count unseeded when it was never loaded', () => {
     const client = makeClient()
     seed(client, [ message('m1', '2026-12-01T00:00:00Z') ], null)
@@ -151,6 +169,144 @@ describe('trackMessage', () => {
     runUpdate()
 
     expect(readState(client).count).toBeNull()
+  })
+})
+
+describe('addInAppMessageToCache', () => {
+  function readPrecision(client: Client, variables = aggregateVariables) {
+    const { cache } = (client as any).graphqlClient
+    return cache.readQuery({ query: FetchInAppMessagesAggregateDocument, variables })?.messagesAggregate
+  }
+
+  it('stops the count at the cap and marks it AT_LEAST', () => {
+    const client = makeClient()
+    seed(client, [], 100)
+
+    client.addInAppMessageToCache(message('m1', '2026-12-01T00:00:00Z'))
+
+    expect(readPrecision(client)).toMatchObject({ count: 100, precision: 'AT_LEAST' })
+  })
+
+  it('does not seed a count that was never loaded', () => {
+    const client = makeClient()
+    seed(client, [], null)
+
+    client.addInAppMessageToCache(message('m1', '2026-12-01T00:00:00Z'))
+
+    expect(readPrecision(client)).toBeUndefined()
+  })
+
+  it('counts past 100 when the client counts exactly', () => {
+    const client = new Client({ publicKey: 'pk_test', targetEnvironment: 'test', inAppUnreadCountMax: null })
+    client.setIdentity(ACCOUNT_UID, 'token-1')
+    const exactVariables = { input: { ...aggregateVariables.input, maxCount: null } }
+    ;(client as any).graphqlClient.cache.writeQuery({
+      query: FetchInAppMessagesAggregateDocument,
+      variables: exactVariables,
+      data: { messagesAggregate: { __typename: 'FetchInAppMessagesAggregateResponse', count: 100, precision: 'EXACT' } },
+    })
+
+    client.addInAppMessageToCache(message('m1', '2026-12-01T00:00:00Z'))
+
+    expect(readPrecision(client, exactVariables)).toMatchObject({ count: 101, precision: 'EXACT' })
+  })
+})
+
+describe('trackAllMessages', () => {
+  it('settles the count of the account it was called for, after an account switch', () => {
+    const client = makeClient()
+    seed(client, [ message('m1', '2026-12-01T00:00:00Z') ], 1)
+    const { cache } = (client as any).graphqlClient
+    let runUpdate: () => void = () => {}
+    ;(client as any).graphqlClient.mutate = vi.fn(({ update }: any) => {
+      runUpdate = () => update(cache)
+      return Promise.resolve({})
+    })
+
+    client.trackAllMessages()
+    client.setIdentity('user-2', 'token-2')
+    const otherVariables = { input: { ...aggregateVariables.input, accountUid: 'user-2' } }
+    cache.writeQuery({
+      query: FetchInAppMessagesAggregateDocument,
+      variables: otherVariables,
+      data: { messagesAggregate: { __typename: 'FetchInAppMessagesAggregateResponse', count: 5, precision: 'EXACT' } },
+    })
+    runUpdate()
+
+    expect(readState(client).count).toBe(0)
+    expect(cache.readQuery({ query: FetchInAppMessagesAggregateDocument, variables: otherVariables })
+      ?.messagesAggregate?.count).toBe(5)
+  })
+})
+
+describe('watchFetchInAppMessagesAggregate registrations', () => {
+  it('keeps refetching for the consumers still watching when one stops', () => {
+    const client = makeClient()
+    const panelRefetch = vi.fn().mockResolvedValue(undefined)
+    const bellRefetch = vi.fn().mockResolvedValue(undefined)
+    const refetches = [ panelRefetch, bellRefetch ]
+    vi.spyOn((client as any).graphqlClient, 'watchQuery').mockImplementation(() => ({
+      refetch: refetches.shift(),
+      subscribe: () => ({ unsubscribe: vi.fn() }),
+    }) as any)
+
+    const stopPanel = client.watchFetchInAppMessagesAggregate(() => {})
+    client.watchFetchInAppMessagesAggregate(() => {})
+    stopPanel()
+    ;(client as any).scheduleWatchedQueryRefetch([ 'watchFetchInAppMessagesAggregate' ])
+    vi.runAllTimers()
+
+    expect(panelRefetch).not.toHaveBeenCalled()
+    expect(bellRefetch).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('trackMessage across an account switch', () => {
+  it('adjusts the count of the account that marked the message', () => {
+    const client = makeClient()
+    seed(client, [ message('m1', '2026-12-01T00:00:00Z') ], 3)
+    const { cache } = (client as any).graphqlClient
+    let runUpdate: () => void = () => {}
+    ;(client as any).graphqlClient.mutate = vi.fn(({ update }: any) => {
+      runUpdate = () => update(cache)
+      return Promise.resolve({})
+    })
+    const otherVariables = { input: { ...aggregateVariables.input, accountUid: 'user-2' } }
+
+    client.trackMessage({ id: 'm1', status: 'READ', timestamp: '2026-12-03T00:00:00Z' })
+    client.setIdentity('user-2', 'token-2')
+    cache.writeQuery({
+      query: FetchInAppMessagesAggregateDocument,
+      variables: otherVariables,
+      data: { messagesAggregate: { __typename: 'FetchInAppMessagesAggregateResponse', count: 5, precision: 'EXACT' } },
+    })
+    runUpdate()
+
+    expect(readState(client).count).toBe(2)
+    expect(cache.readQuery({ query: FetchInAppMessagesAggregateDocument, variables: otherVariables })
+      ?.messagesAggregate?.count).toBe(5)
+  })
+})
+
+describe('inAppUnreadCountMax', () => {
+  function watchedMaxCount(inAppUnreadCountMax: number | null) {
+    const client = new Client({ publicKey: 'pk_test', targetEnvironment: 'test', inAppUnreadCountMax })
+    client.setIdentity(ACCOUNT_UID, 'token-1')
+    const watchQuery = vi.spyOn((client as any).graphqlClient, 'watchQuery').mockImplementation(() => ({
+      refetch: vi.fn(),
+      subscribe: () => ({ unsubscribe: vi.fn() }),
+    }) as any)
+    client.watchFetchInAppMessagesAggregate(() => {})
+    return (watchQuery.mock.calls[0][0] as any).variables.input.maxCount
+  }
+
+  it('keeps the cap within what the server accepts', () => {
+    expect(watchedMaxCount(0)).toBe(1)
+    expect(watchedMaxCount(-5)).toBe(1)
+    expect(watchedMaxCount(2.7)).toBe(2)
+    expect(watchedMaxCount(5000)).toBe(1000)
+    expect(watchedMaxCount(Number.NaN)).toBe(100)
+    expect(watchedMaxCount(null)).toBeNull()
   })
 })
 
