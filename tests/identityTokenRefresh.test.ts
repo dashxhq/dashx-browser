@@ -48,6 +48,43 @@ describe('setIdentity with a new token while the socket is live', () => {
     client.disconnectWebSocket()
   })
 
+  it('keeps an unchanged member session through SDK identity changes and retry backoff', async () => {
+    const client = makeClient()
+    const onOpen = vi.fn()
+    client.connectWebSocket({ queryParams: { accountToken: 'session' }, onOpen })
+    const first = latestSocket()
+    client.setIdentity('first', 'token-one')
+    expect(latestSocket()).toBe(first)
+    // Some WebSocket adapters do not expose the handshake URL.
+    Reflect.deleteProperty(first, 'url')
+    first.accept()
+    expect(onOpen).toHaveBeenCalledOnce()
+    client.setIdentity('second', 'token-two')
+    expect(first.readyState).toBe(FakeWebSocket.OPEN)
+    expect(first.sent.filter((message) => message.type === 'SUBSCRIBE')).toEqual([])
+    first.serverClose(1006)
+    client.setIdentity('second', 'token-three')
+    expect(latestSocket()).toBe(first)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    expect(latestSocket().identityToken).toBeNull()
+    client.disconnectWebSocket()
+  })
+
+  it('reports an invalid endpoint through onError without throwing from the client', () => {
+    const onError = vi.fn()
+    vi.stubGlobal('WebSocket', class extends FakeWebSocket {
+      constructor(url: string) {
+        super(new URL(url).href)
+      }
+    })
+    const client = makeClient()
+    client.realtimeBaseUri = 'wss://[invalid'
+    client.connectWebSocket({ onError })
+    expect(onError).toHaveBeenCalledOnce()
+    client.disconnectWebSocket()
+  })
+
   it('keeps product subscriptions on member sockets and account subscriptions on visitor sockets', () => {
     const client = makeClient()
     client.targetProduct = 'web'

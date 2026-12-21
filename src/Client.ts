@@ -13,7 +13,7 @@ import { PERSONAL_DATA_URL_PARAMS, maskQueryParams, runBeforeSend } from './priv
 import type { BeforeSend } from './privacy'
 import packageInfo from '../package.json'
 import SearchRecordsInputBuilder, { FetchRecordsOptions, SearchRecordsOptions } from './SearchRecordsInputBuilder'
-import WebSocketManager from './WebSocketManager'
+import WebSocketManager, { splitWebSocketUrl } from './WebSocketManager'
 import {
   AddItemToCartDocument,
   ApplyCouponToCartDocument,
@@ -876,8 +876,10 @@ class Client {
     // token whenever its socket opens. The next reconnect uses the new token. A socket still in its
     // handshake reconnects: the server may yet refuse the old token it carries.
     if (tokenChanged && this.#websocketRequested) {
+      const url = this.#webSocketUrl(this.#managedQueryParams())
+      if (this.#websocketManager?.usesAccountSession(url)) return
       if (sameUser && this.#managedSocketAccepted && this.#websocketManager?.isConnected) {
-        this.#websocketManager.setUrl(this.#webSocketUrl(this.#managedQueryParams()))
+        this.#websocketManager.setUrl(url)
       } else {
         this.logger.log('Identity token changed — reconnecting the WebSocket')
         this.#openManagedWebSocket()
@@ -2364,7 +2366,8 @@ class Client {
       return
     }
 
-    if (event.code !== UNAUTHORIZED_CLOSE_CODE) {
+    // Refreshing the SDK identity cannot repair a rejected dashboard session.
+    if (event.code !== UNAUTHORIZED_CLOSE_CODE || this.#websocketManager?.hasAccountToken) {
       this.#stopManagedWebSocketRetries()
       return
     }
@@ -2409,6 +2412,10 @@ class Client {
           return
         }
         this.identityToken = token
+        if (this.#websocketManager?.usesAccountSession(this.#webSocketUrl(this.#managedQueryParams()))) {
+          this.#scheduleIdentityTokenRenewal()
+          return
+        }
         this.#openManagedWebSocket()
       })
       .catch((error) => {
@@ -2876,8 +2883,7 @@ class Client {
   }
 
   #webSocketUrl(queryParams?: Record<string, string>): string {
-    const url = new URL(this.realtimeBaseUri, globalThis.location?.href)
-    const params = url.searchParams
+    const { endpoint, params } = splitWebSocketUrl(this.realtimeBaseUri)
     for (const [ key, value ] of Object.entries(queryParams ?? {})) {
       params.set(key, value)
     }
@@ -2888,7 +2894,8 @@ class Client {
     } else if (this.#identityToken && !params.get('identityToken')) {
       params.set('identityToken', this.#identityToken)
     }
-    return url.href
+    const query = params.toString()
+    return query ? `${endpoint}?${query}` : endpoint
   }
 
   private subscribeToInAppMessages(wsManager?: WebSocketManager): void {

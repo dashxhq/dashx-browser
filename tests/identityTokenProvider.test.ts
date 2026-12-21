@@ -52,6 +52,25 @@ describe('identityTokenProvider', () => {
     client.disconnectWebSocket()
   })
 
+  it('renews the SDK identity without reopening an account-token socket', async () => {
+    const provider = vi.fn()
+      .mockResolvedValueOnce(token('first', 24_000))
+      .mockResolvedValueOnce(token('second', 2 * HOUR))
+    const client = makeClient(provider)
+    client.connectWebSocket({ queryParams: { accountToken: 'session' } })
+    await settle()
+    latestSocket().accept()
+    await vi.advanceTimersByTimeAsync(12_000)
+    expect(client.identityToken).toContain('second')
+    expect(FakeWebSocket.instances).toHaveLength(1)
+    expect(client.isWebSocketConnected).toBe(true)
+    latestSocket().serverClose(4401)
+    await settle()
+    expect(provider).toHaveBeenCalledTimes(2)
+    expect(client.isWebSocketActive).toBe(false)
+    client.disconnectWebSocket()
+  })
+
   it('renews the token before it expires and reconnects with the new one', async () => {
     const provider = vi.fn()
       .mockResolvedValueOnce(token('first', 12 * HOUR))

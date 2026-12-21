@@ -38,8 +38,18 @@ export interface WebSocketOptions {
   onReconnectFailed?: () => void
 }
 
+// Leave endpoint validation to the WebSocket constructor so failures reach onError.
+export function splitWebSocketUrl(url: string) {
+  const start = url.indexOf('?')
+  return {
+    endpoint: start < 0 ? url : url.slice(0, start),
+    params: new URLSearchParams(start < 0 ? '' : url.slice(start + 1)),
+  }
+}
+
 export class WebSocketManager {
   private ws: WebSocket | null = null
+  private connectionUrl: string | null = null
   private reconnectAttempts = 0
   private lastConnectTime = 0
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -266,6 +276,7 @@ export class WebSocketManager {
 
     try {
       this.ws = new WebSocket(this.options.url, this.options.protocols)
+      this.connectionUrl = this.options.url
       this.setupEventHandlers()
 
       this.logger.log('WebSocket created, waiting for connection...')
@@ -301,6 +312,7 @@ export class WebSocketManager {
     if (this.ws) {
       this.ws.close()
       this.ws = null
+      this.connectionUrl = null
     }
   }
 
@@ -339,7 +351,11 @@ export class WebSocketManager {
   }
 
   get hasAccountToken(): boolean {
-    return !!this.ws && new URL(this.ws.url).searchParams.has('accountToken')
+    return this.connectionUrl !== null && splitWebSocketUrl(this.connectionUrl).params.has('accountToken')
+  }
+
+  usesAccountSession(url: string): boolean {
+    return !this.stopped && this.connectionUrl === url && this.options.url === url && this.hasAccountToken
   }
 
   get queuedMessageCount(): number {
