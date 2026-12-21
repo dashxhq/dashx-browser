@@ -2909,12 +2909,10 @@ class Client {
       return
     }
 
-    // The server scopes the account subscription to an identified visitor, so a
-    // uid without an identity token is rejected. Omit it rather than earning a
-    // permission error on every connect; `targetProduct` is unrelated and stays.
-    // `identify()` and single-arg `setIdentity()` both leave the token null, so
-    // warn instead of dropping live in-app messages with no explanation.
-    if (this.#accountUid && !this.#identityToken) {
+    // An account token takes precedence over visitor identity. The server
+    // subscribes members to their personal inbox during the handshake.
+    const visitorUid = manager.hasAccountToken ? null : this.#accountUid
+    if (visitorUid && !this.#identityToken) {
       this.logger.warn(
         'accountUid is set but no identity token is configured — skipping the in-app message '
         + 'subscription, so live in-app messages will not arrive. Pass a token via '
@@ -2922,10 +2920,15 @@ class Client {
       )
     }
 
+    const accountUid = this.#identityToken && visitorUid
+    if (!accountUid && !this.targetProduct) {
+      return
+    }
+
     const subscribeMessage: WebsocketMessageType = {
       type: WebsocketMessage.SUBSCRIBE,
       data: {
-        ...(this.#identityToken ? { accountUid: this.#accountUid } : {}),
+        ...(accountUid ? { accountUid } : {}),
         targetProduct: this.targetProduct,
       },
     }

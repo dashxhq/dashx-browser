@@ -343,6 +343,10 @@ export class WebSocketManager {
     return this.ws?.readyState === WebSocket.OPEN
   }
 
+  get hasAccountToken(): boolean {
+    return !!this.ws && new URL(this.ws.url).searchParams.has('accountToken')
+  }
+
   get queuedMessageCount(): number {
     return this.messageQueue.length
   }

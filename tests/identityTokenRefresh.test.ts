@@ -28,6 +28,46 @@ describe('setIdentity with a new token while the socket is live', () => {
     vi.restoreAllMocks()
   })
 
+  it('uses the member inbox on connect, identity refresh and reconnect', async () => {
+    const client = makeClient()
+    client.setIdentity('member', token('first', HOUR, user('member')))
+    client.connectWebSocket({ queryParams: { accountToken: 'session' } })
+    const first = latestSocket()
+    first.accept()
+    client.setIdentity('member', token('fresh', 2 * HOUR, user('member')))
+    first.serverClose(1006)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(latestSocket()).not.toBe(first)
+    latestSocket().accept()
+
+    for (const socket of FakeWebSocket.instances) {
+      expect(socket.sent.filter((message) => message.type === 'SUBSCRIBE')).toEqual([])
+    }
+    client.disconnectWebSocket()
+  })
+
+  it('keeps product subscriptions on member sockets and account subscriptions on visitor sockets', () => {
+    const client = makeClient()
+    client.targetProduct = 'web'
+    client.setIdentity('visitor', token('first', HOUR, user('visitor')))
+    const member = client.createWebSocketConnection({ queryParams: { accountToken: 'session' } })
+    member.connect()
+    const memberSocket = latestSocket()
+    client.connectWebSocket()
+    const visitorSocket = latestSocket()
+    memberSocket.accept()
+    visitorSocket.accept()
+
+    expect(memberSocket.sent.filter((message) => message.type === 'SUBSCRIBE')).toEqual([
+      { type: 'SUBSCRIBE', data: { targetProduct: 'web' } },
+    ])
+    expect(visitorSocket.sent).toContainEqual({
+      type: 'SUBSCRIBE', data: { targetProduct: 'web', accountUid: 'visitor' },
+    })
+    member.disconnect()
+    client.disconnectWebSocket()
+  })
+
   it('keeps the socket for a refreshed token of the same user, even when every accepted connection refetches one', () => {
     const client = makeClient()
     client.setIdentity('member', token('first', 7 * 24 * HOUR, user('member')))
