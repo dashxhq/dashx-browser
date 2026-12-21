@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.18.1
+
+### Fixed
+
+- Member WebSockets use `accountToken` for the personal inbox and skip the visitor notification subscription that caused permission errors. SDK GraphQL requests still use `identityToken`.
+- Refreshing the SDK identity keeps an unchanged member connection open and preserves its reconnect delay.
+- WebSocket connection logs omit URLs and raw error events that can contain credentials.
+
 ## 0.18.0
 
 ### Added
