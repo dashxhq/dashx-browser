@@ -199,8 +199,8 @@ export class WebSocketManager {
           setTimeout(() => {
             clearInterval(checkInterval)
           }, this.options.pingTimeout + 500)
-        } catch (error) {
-          this.logger.error('Failed to send verification ping:', error)
+        } catch {
+          this.logger.error('Failed to send verification ping')
           this.connect()
         }
       } else {
@@ -260,11 +260,6 @@ export class WebSocketManager {
     }
     this.lastConnectTime = Date.now()
 
-    this.logger.log('connect(): proceeding — creating WebSocket', {
-      url: this.options.url,
-      protocols: this.options.protocols,
-    })
-
     this.isConnecting = true
     this.shouldReconnect = true
     this.stopped = false
@@ -289,7 +284,7 @@ export class WebSocketManager {
       }, this.options.connectionTimeout)
 
     } catch (error) {
-      this.logger.error('Failed to create WebSocket:', error)
+      this.logger.error('Failed to create WebSocket')
       this.isConnecting = false
       this.options.onError(error as Event)
       this.scheduleReconnect()

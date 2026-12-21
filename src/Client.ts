@@ -2825,12 +2825,6 @@ class Client {
   // identity-token change (`setIdentity` only auto-reconnects the
   // `connectWebSocket`-managed socket; see `setIdentity`).
   createWebSocketConnection(options?: WebSocketConnectionOptions): WebSocketManager {
-    // Build URL with query parameters. `identityToken` is auto-injected from
-    // the stored value (set via `setIdentity`) so the SDK uses the same token
-    // for both GraphQL (X-Identity-Token header) and the WS handshake — the
-    // server identifies the visitor from it, which gates InApp Chat ownership.
-    // The key is camelCase to match the other handshake params
-    // (`publicKey`/`targetEnvironment`).
     const wsManager = new WebSocketManager({
       url: this.#webSocketUrl(options?.queryParams),
       onOpen: () => {
@@ -2855,7 +2849,7 @@ class Client {
         options?.onClose?.(event)
       },
       onError: (error) => {
-        this.logger.error('WebSocket error:', error)
+        this.logger.error('WebSocket error')
         options?.onError?.(error)
       },
       onReconnect: (attempt) => {
@@ -2882,21 +2876,19 @@ class Client {
   }
 
   #webSocketUrl(queryParams?: Record<string, string>): string {
-    const mergedParams: Record<string, string> = { ...(queryParams ?? {}) }
-    if (this.#identityToken && !mergedParams.identityToken) {
-      mergedParams.identityToken = this.#identityToken
+    const url = new URL(this.realtimeBaseUri, globalThis.location?.href)
+    const params = url.searchParams
+    for (const [ key, value ] of Object.entries(queryParams ?? {})) {
+      params.set(key, value)
     }
 
-    const paramKeys = Object.keys(mergedParams)
-    if (paramKeys.length === 0) {
-      return this.realtimeBaseUri
+    // Member sessions use the account token alone. GraphQL still needs the SDK identity.
+    if (params.has('accountToken')) {
+      params.delete('identityToken')
+    } else if (this.#identityToken && !params.get('identityToken')) {
+      params.set('identityToken', this.#identityToken)
     }
-
-    const params = new URLSearchParams()
-    paramKeys.forEach((key) => {
-      params.append(key, mergedParams[key])
-    })
-    return `${this.realtimeBaseUri}?${params.toString()}`
+    return url.href
   }
 
   private subscribeToInAppMessages(wsManager?: WebSocketManager): void {
