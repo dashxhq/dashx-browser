@@ -38,8 +38,18 @@ export interface WebSocketOptions {
   onReconnectFailed?: () => void
 }
 
+// Leave endpoint validation to the WebSocket constructor so failures reach onError.
+export function splitWebSocketUrl(url: string) {
+  const start = url.indexOf('?')
+  return {
+    endpoint: start < 0 ? url : url.slice(0, start),
+    params: new URLSearchParams(start < 0 ? '' : url.slice(start + 1)),
+  }
+}
+
 export class WebSocketManager {
   private ws: WebSocket | null = null
+  private connectionUrl: string | null = null
   private reconnectAttempts = 0
   private lastConnectTime = 0
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -199,8 +209,8 @@ export class WebSocketManager {
           setTimeout(() => {
             clearInterval(checkInterval)
           }, this.options.pingTimeout + 500)
-        } catch (error) {
-          this.logger.error('Failed to send verification ping:', error)
+        } catch {
+          this.logger.error('Failed to send verification ping')
           this.connect()
         }
       } else {
@@ -260,17 +270,13 @@ export class WebSocketManager {
     }
     this.lastConnectTime = Date.now()
 
-    this.logger.log('connect(): proceeding — creating WebSocket', {
-      url: this.options.url,
-      protocols: this.options.protocols,
-    })
-
     this.isConnecting = true
     this.shouldReconnect = true
     this.stopped = false
 
     try {
       this.ws = new WebSocket(this.options.url, this.options.protocols)
+      this.connectionUrl = this.options.url
       this.setupEventHandlers()
 
       this.logger.log('WebSocket created, waiting for connection...')
@@ -289,7 +295,7 @@ export class WebSocketManager {
       }, this.options.connectionTimeout)
 
     } catch (error) {
-      this.logger.error('Failed to create WebSocket:', error)
+      this.logger.error('Failed to create WebSocket')
       this.isConnecting = false
       this.options.onError(error as Event)
       this.scheduleReconnect()
@@ -306,6 +312,7 @@ export class WebSocketManager {
     if (this.ws) {
       this.ws.close()
       this.ws = null
+      this.connectionUrl = null
     }
   }
 
@@ -341,6 +348,14 @@ export class WebSocketManager {
 
   get isConnected(): boolean {
     return this.ws?.readyState === WebSocket.OPEN
+  }
+
+  get hasAccountToken(): boolean {
+    return this.connectionUrl !== null && splitWebSocketUrl(this.connectionUrl).params.has('accountToken')
+  }
+
+  usesAccountSession(url: string): boolean {
+    return !this.stopped && this.connectionUrl === url && this.options.url === url && this.hasAccountToken
   }
 
   get queuedMessageCount(): number {

@@ -28,6 +28,139 @@ describe('setIdentity with a new token while the socket is live', () => {
     vi.restoreAllMocks()
   })
 
+  it('uses the member inbox on connect, identity refresh and reconnect', async () => {
+    const client = makeClient()
+    client.setIdentity('member', token('first', HOUR, user('member')))
+    client.connectWebSocket({ queryParams: { accountToken: 'session' } })
+    const first = latestSocket()
+    first.accept()
+    client.setIdentity('member', token('fresh', 2 * HOUR, user('member')))
+    first.serverClose(1006)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(latestSocket()).not.toBe(first)
+    latestSocket().accept()
+
+    for (const socket of FakeWebSocket.instances) {
+      expect(new URL(socket.url).searchParams.get('accountToken')).toBe('session')
+      expect(socket.identityToken).toBeNull()
+      expect(socket.sent.filter((message) => message.type === 'SUBSCRIBE')).toEqual([])
+    }
+    client.disconnectWebSocket()
+  })
+
+  it('keeps an unchanged member session through SDK identity changes and retry backoff', async () => {
+    const client = makeClient()
+    const onOpen = vi.fn()
+    client.connectWebSocket({ queryParams: { accountToken: 'session' }, onOpen })
+    const first = latestSocket()
+    client.setIdentity('first', 'token-one')
+    expect(latestSocket()).toBe(first)
+    // Some WebSocket adapters do not expose the handshake URL.
+    Reflect.deleteProperty(first, 'url')
+    first.accept()
+    expect(onOpen).toHaveBeenCalledOnce()
+    client.setIdentity('second', 'token-two')
+    expect(first.readyState).toBe(FakeWebSocket.OPEN)
+    expect(first.sent.filter((message) => message.type === 'SUBSCRIBE')).toEqual([])
+    first.serverClose(1006)
+    client.setIdentity('second', 'token-three')
+    expect(latestSocket()).toBe(first)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(FakeWebSocket.instances).toHaveLength(2)
+    expect(latestSocket().identityToken).toBeNull()
+    client.disconnectWebSocket()
+  })
+
+  it('reports an invalid endpoint through onError without throwing from the client', () => {
+    const onError = vi.fn()
+    vi.stubGlobal('WebSocket', class extends FakeWebSocket {
+      constructor(url: string) {
+        super(new URL(url).href)
+      }
+    })
+    const client = makeClient()
+    client.realtimeBaseUri = 'wss://[invalid'
+    client.connectWebSocket({ onError })
+    expect(onError).toHaveBeenCalledOnce()
+    client.disconnectWebSocket()
+  })
+
+  it('keeps product subscriptions on member sockets and account subscriptions on visitor sockets', () => {
+    const client = makeClient()
+    client.targetProduct = 'web'
+    client.setIdentity('visitor', token('first', HOUR, user('visitor')))
+    const queryParams = Object.freeze({ accountToken: 'session', identityToken: 'explicit' })
+    const member = client.createWebSocketConnection({ queryParams })
+    member.connect()
+    const memberSocket = latestSocket()
+    client.connectWebSocket()
+    const visitorSocket = latestSocket()
+    memberSocket.accept()
+    visitorSocket.accept()
+
+    expect(memberSocket.identityToken).toBeNull()
+    expect(visitorSocket.identityToken).toContain('first')
+    expect(memberSocket.sent.filter((message) => message.type === 'SUBSCRIBE')).toEqual([
+      { type: 'SUBSCRIBE', data: { targetProduct: 'web' } },
+    ])
+    expect(visitorSocket.sent).toContainEqual({
+      type: 'SUBSCRIBE', data: { targetProduct: 'web', accountUid: 'visitor' },
+    })
+    member.disconnect()
+    client.disconnectWebSocket()
+  })
+
+  it('applies account precedence to the full handshake and preserves unrelated parameters', () => {
+    const client = makeClient()
+    client.realtimeBaseUri = 'wss://realtime.test/socket?region=west&identityToken=base'
+    client.connectWebSocket({ queryParams: { accountToken: 'session' } })
+    const url = new URL(latestSocket().url)
+    expect(url.pathname).toBe('/socket')
+    expect(url.searchParams.get('region')).toBe('west')
+    expect(url.searchParams.get('accountToken')).toBe('session')
+    expect(url.searchParams.has('identityToken')).toBe(false)
+    client.disconnectWebSocket()
+  })
+
+  it('authenticates notification queries with the SDK identity while the member inbox is connected', async () => {
+    const headers: Headers[] = []
+    vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+      headers.push(new Headers(init.headers))
+      return Response.json({
+        data: { messages: [], messagesAggregate: { count: 0, precision: 'EXACT' } },
+      })
+    })
+    const client = makeClient()
+    client.setIdentity('member', 'sdk-identity')
+    client.connectWebSocket({ queryParams: { accountToken: 'session' } })
+    latestSocket().accept()
+    await client.fetchInAppMessages()
+
+    expect(headers).toHaveLength(2)
+    for (const request of headers) {
+      expect(request.get('X-Identity-Token')).toBe('sdk-identity')
+      expect(request.has('X-Account-Token')).toBe(false)
+    }
+    client.disconnectWebSocket()
+  })
+
+  it('keeps socket URLs and raw error events out of logs while reporting errors to the owner', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const onError = vi.fn()
+    const client = makeClient()
+    client.connectWebSocket({ queryParams: { accountToken: 'test-session-value' }, onError })
+    const event = new Event('error')
+    Object.defineProperty(event, 'target', { value: latestSocket() })
+    latestSocket().onerror?.(event)
+
+    expect(onError).toHaveBeenCalledWith(event)
+    const args = [ ...log.mock.calls, ...error.mock.calls ].flat()
+    expect(args).not.toContain(event)
+    expect(JSON.stringify(args)).not.toContain('test-session-value')
+    client.disconnectWebSocket()
+  })
+
   it('keeps the socket for a refreshed token of the same user, even when every accepted connection refetches one', () => {
     const client = makeClient()
     client.setIdentity('member', token('first', 7 * 24 * HOUR, user('member')))

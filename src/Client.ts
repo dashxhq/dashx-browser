@@ -13,7 +13,7 @@ import { PERSONAL_DATA_URL_PARAMS, maskQueryParams, runBeforeSend } from './priv
 import type { BeforeSend } from './privacy'
 import packageInfo from '../package.json'
 import SearchRecordsInputBuilder, { FetchRecordsOptions, SearchRecordsOptions } from './SearchRecordsInputBuilder'
-import WebSocketManager from './WebSocketManager'
+import WebSocketManager, { splitWebSocketUrl } from './WebSocketManager'
 import {
   AddItemToCartDocument,
   ApplyCouponToCartDocument,
@@ -876,8 +876,10 @@ class Client {
     // token whenever its socket opens. The next reconnect uses the new token. A socket still in its
     // handshake reconnects: the server may yet refuse the old token it carries.
     if (tokenChanged && this.#websocketRequested) {
+      const url = this.#webSocketUrl(this.#managedQueryParams())
+      if (this.#websocketManager?.usesAccountSession(url)) return
       if (sameUser && this.#managedSocketAccepted && this.#websocketManager?.isConnected) {
-        this.#websocketManager.setUrl(this.#webSocketUrl(this.#managedQueryParams()))
+        this.#websocketManager.setUrl(url)
       } else {
         this.logger.log('Identity token changed — reconnecting the WebSocket')
         this.#openManagedWebSocket()
@@ -2364,7 +2366,8 @@ class Client {
       return
     }
 
-    if (event.code !== UNAUTHORIZED_CLOSE_CODE) {
+    // Refreshing the SDK identity cannot repair a rejected dashboard session.
+    if (event.code !== UNAUTHORIZED_CLOSE_CODE || this.#websocketManager?.hasAccountToken) {
       this.#stopManagedWebSocketRetries()
       return
     }
@@ -2409,6 +2412,10 @@ class Client {
           return
         }
         this.identityToken = token
+        if (this.#websocketManager?.usesAccountSession(this.#webSocketUrl(this.#managedQueryParams()))) {
+          this.#scheduleIdentityTokenRenewal()
+          return
+        }
         this.#openManagedWebSocket()
       })
       .catch((error) => {
@@ -2825,12 +2832,6 @@ class Client {
   // identity-token change (`setIdentity` only auto-reconnects the
   // `connectWebSocket`-managed socket; see `setIdentity`).
   createWebSocketConnection(options?: WebSocketConnectionOptions): WebSocketManager {
-    // Build URL with query parameters. `identityToken` is auto-injected from
-    // the stored value (set via `setIdentity`) so the SDK uses the same token
-    // for both GraphQL (X-Identity-Token header) and the WS handshake — the
-    // server identifies the visitor from it, which gates InApp Chat ownership.
-    // The key is camelCase to match the other handshake params
-    // (`publicKey`/`targetEnvironment`).
     const wsManager = new WebSocketManager({
       url: this.#webSocketUrl(options?.queryParams),
       onOpen: () => {
@@ -2855,7 +2856,7 @@ class Client {
         options?.onClose?.(event)
       },
       onError: (error) => {
-        this.logger.error('WebSocket error:', error)
+        this.logger.error('WebSocket error')
         options?.onError?.(error)
       },
       onReconnect: (attempt) => {
@@ -2882,21 +2883,19 @@ class Client {
   }
 
   #webSocketUrl(queryParams?: Record<string, string>): string {
-    const mergedParams: Record<string, string> = { ...(queryParams ?? {}) }
-    if (this.#identityToken && !mergedParams.identityToken) {
-      mergedParams.identityToken = this.#identityToken
+    const { endpoint, params } = splitWebSocketUrl(this.realtimeBaseUri)
+    for (const [ key, value ] of Object.entries(queryParams ?? {})) {
+      params.set(key, value)
     }
 
-    const paramKeys = Object.keys(mergedParams)
-    if (paramKeys.length === 0) {
-      return this.realtimeBaseUri
+    // Member sessions use the account token alone. GraphQL still needs the SDK identity.
+    if (params.has('accountToken')) {
+      params.delete('identityToken')
+    } else if (this.#identityToken && !params.get('identityToken')) {
+      params.set('identityToken', this.#identityToken)
     }
-
-    const params = new URLSearchParams()
-    paramKeys.forEach((key) => {
-      params.append(key, mergedParams[key])
-    })
-    return `${this.realtimeBaseUri}?${params.toString()}`
+    const query = params.toString()
+    return query ? `${endpoint}?${query}` : endpoint
   }
 
   private subscribeToInAppMessages(wsManager?: WebSocketManager): void {
@@ -2909,12 +2908,10 @@ class Client {
       return
     }
 
-    // The server scopes the account subscription to an identified visitor, so a
-    // uid without an identity token is rejected. Omit it rather than earning a
-    // permission error on every connect; `targetProduct` is unrelated and stays.
-    // `identify()` and single-arg `setIdentity()` both leave the token null, so
-    // warn instead of dropping live in-app messages with no explanation.
-    if (this.#accountUid && !this.#identityToken) {
+    // An account token takes precedence over visitor identity. The server
+    // subscribes members to their personal inbox during the handshake.
+    const visitorUid = manager.hasAccountToken ? null : this.#accountUid
+    if (visitorUid && !this.#identityToken) {
       this.logger.warn(
         'accountUid is set but no identity token is configured — skipping the in-app message '
         + 'subscription, so live in-app messages will not arrive. Pass a token via '
@@ -2922,10 +2919,15 @@ class Client {
       )
     }
 
+    const accountUid = this.#identityToken && visitorUid
+    if (!accountUid && !this.targetProduct) {
+      return
+    }
+
     const subscribeMessage: WebsocketMessageType = {
       type: WebsocketMessage.SUBSCRIBE,
       data: {
-        ...(this.#identityToken ? { accountUid: this.#accountUid } : {}),
+        ...(accountUid ? { accountUid } : {}),
         targetProduct: this.targetProduct,
       },
     }
